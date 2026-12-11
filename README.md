@@ -2,4 +2,22 @@
 
 A Raft-replicated key-value store on its own LSM storage engine. A deterministic simulator breaks it on purpose with partitions, crashes, clock skew and disk faults, and a linearizability checker verifies every history.
 
-**Status:** design stage. The design is in [DECISIONS.md](DECISIONS.md), and the code starts next. Each bug the simulator finds will be logged in `BUGS.md` with the seed that reproduces it.
+**Status:** storage engine started. The design is in [DECISIONS.md](DECISIONS.md). Each bug the simulator finds will be logged in `BUGS.md` with the seed that reproduces it.
+
+| Crate | State |
+|---|---|
+| `fl-env` | `Env` and `Disk` traits: the only way to reach time, randomness, network and disk |
+| `fl-storage` | WAL (CRC32C framing, atomic batches, torn-tail truncation) and memtable |
+| `fl-sim` | Seeded simulator with a crashing disk; checks that recovery never loses an acknowledged write |
+
+Raft, the linearizability checker and the TCP server come next.
+
+## Run it
+
+```
+cargo test
+cargo run --release -p fl-sim -- --seeds 0..2000
+cargo run --release -p fl-sim -- --seeds 0..20 --lying-fsync   # a disk that lies about fsync: every seed should fail
+```
+
+A failing seed prints as `seed 18 step 26: ...`, and rerunning that seed replays the same run exactly.

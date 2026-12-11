@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Determinism contract (DECISIONS.md D3)
+        run: |
+          if grep -rnE 'std::time|std::net|thread_rng|rand::rng\(' crates --include='*.rs' | grep -v '^crates/fl-server/'; then
+            echo "Nondeterminism outside fl-server. Route it through fl-env."; exit 1
+          fi
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo run --release -p fl-sim -- --seeds 0..2000
