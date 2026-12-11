@@ -1,0 +1,115 @@
+# faultline: decisions
+
+Numbered. A decision changes only through a new entry that names the one it replaces.
+
+## D1. Goal
+A replicated key-value store whose correctness claim is backed by evidence, not just asserted:
+- **Linearizable** `get` / `put` / `delete` / `cas` across a 3- or 5-node Raft cluster.
+- The store must survive partitions, crashes, clock skew and disk faults that a deterministic simulator injects.
+- An independent linearizability checker verifies every simulated history.
+
+**Out of scope:**
+- Membership changes.
+- Multi-key transactions.
+- Range scans across the cluster.
+- Being production-ready.
+
+## D2. Language and layout
+- Rust, stable toolchain.
+- **One Cargo workspace with these crates:**
+
+| Crate | Contents |
+|---|---|
+| `fl-env` | The `Env` trait: time, randomness, network, disk |
+| `fl-storage` | Log-structured merge-tree (LSM) engine: write-ahead log (WAL), memtable, SSTables, compaction |
+| `fl-raft` | Consensus |
+| `fl-kv` | State machine and client protocol |
+| `fl-sim` | Deterministic simulator and fault injectors |
+| `fl-check` | Linearizability checker |
+| `fl-server` | Real TCP mode |
+
+- **Async is kept out of the core.** Raft and storage are synchronous state machines that a driver steps forward. The simulator and the TCP server are two separate drivers.
+  - This is what makes determinism possible. It is the design FoundationDB and TigerBeetle use.
+
+## D3. Determinism contract
+- Everything nondeterministic goes through `Env`:
+  - `now()`
+  - `rng()`
+  - `send(to, msg)`
+  - `recv()`
+  - disk `write` / `fsync` / `read`
+- **Enforcement:** CI greps for `std::time`, `rand::thread_rng` and `std::net` outside `fl-server` and fails the build if it finds them.
+- The simulator owns one seeded `ChaCha8Rng`. The same seed reproduces the exact same run, byte for byte.
+- **Tested directly:** run a seed twice and assert the two event traces hash the same.
+
+## D4. Storage engine
+
+**Write-ahead log (WAL):**
+- Each record is length-prefixed with a CRC32C checksum. Batches are appended, then `fsync`ed.
+- On recovery, replay stops at the **first** bad checksum. A torn tail is truncated, never skipped over.
+
+**Memtable:** a `BTreeMap`, flushed to an SSTable once it passes 4 MiB.
+
+**SSTable:**
+- 4 KiB data blocks, a sparse index, and a bloom filter at 10 bits per key.
+- A footer with a magic number and a checksum.
+- Files are immutable.
+
+**Compaction:** size-tiered at first. Leveled compaction is a later decision if read amplification shows up in benchmarks.
+
+**MANIFEST:** an append-only log of which files are live. A new file becomes visible only after the MANIFEST record for it has been `fsync`ed.
+
+## D5. Raft
+- Follows the Raft paper (Figure 2), with PreVote and CheckQuorum to stop disruptive elections when the network partitions.
+- The Raft log is stored in its own WAL, separate from the KV LSM.
+- **Snapshots:** the KV state at the applied index, sent to followers that fall behind with `InstallSnapshot`.
+
+**Reads use ReadIndex:**
+1. The leader records its commit index.
+2. It confirms it is still leader with one round of heartbeats.
+3. It waits until that index has been applied, then serves the read.
+
+**No lease-based reads.** They depend on bounded clock drift, and the simulator deliberately breaks that assumption.
+
+## D6. Client semantics
+- Every client request carries a `(client_id, seq)` pair. The state machine keeps a session table so a retried write is applied only once.
+- Without this, a write that is retried after a timeout can be applied twice, and the history checker will (correctly) reject the run.
+
+## D7. Simulator faults
+
+**Network:**
+- Drop messages at probability p.
+- Delay messages, with a heavy-tailed distribution.
+- Duplicate messages.
+- Reorder messages.
+- Partition the cluster, including asymmetric partitions where A reaches B but B can't reach A.
+
+**Node:**
+- Crash and restart, losing unsynced writes.
+- Pause for GC-like stalls.
+- Clock skew and clock jumps.
+
+**Disk:**
+- A torn write on the last sector.
+- Lying `fsync`: under a flag, data that was "synced" is lost.
+- Read corruption. This one must be **detected**, never silently returned.
+
+**Running campaigns:**
+- `fl-sim --seeds 0..N --faults <profile>` prints any failing seeds along with a minimized trace.
+
+## D8. Checking
+- Every client operation is recorded as `(invoke_t, complete_t, op, result)`.
+- `fl-check` runs the Wing & Gong algorithm with P-compositionality: histories are checked per key, which keeps the search tractable.
+- **Liveness:** once all faults heal, every pending operation must finish within T simulated seconds.
+- **Durability:** a write that was acknowledged must still be there after any number of crash and restart cycles, as long as a majority of nodes survives.
+
+## D9. Evidence
+- **`BUGS.md`** gets one entry per bug the simulator finds: the seed, the fault profile, the symptom, the root cause, and the commit that fixed it.
+- **Benchmarks** (real TCP mode, 3 nodes on localhost):
+  - Throughput and p50/p99 latency for a 50/50 read/write mix and a 95/5 mix.
+  - The hardware is stated in the results.
+
+## D10. Repo hygiene
+- **No squash merges.** Use rebase or merge commits.
+- One logical change per commit, together with its test.
+- Every feature starts as an issue, and the PR links it.
