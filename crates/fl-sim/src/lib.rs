@@ -1,6 +1,8 @@
 //! Deterministic simulator (D3, D7). One seeded ChaCha8 stream drives every
 //! choice, so a seed replays the same run byte for byte.
 
+pub mod net;
+
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use fl_storage::{Db, Op};
 use rand::{Rng, SeedableRng};
