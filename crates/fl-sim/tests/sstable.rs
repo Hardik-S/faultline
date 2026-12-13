@@ -1,0 +1,102 @@
+use fl_env::Disk;
+use fl_sim::SimDisk;
+use fl_storage::sstable::{self, Table};
+
+/// 40 keys `k00`..`k78` (even numbers only, so odd ones fall between), every fifth a tombstone.
+fn entries() -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    (0..40)
+        .map(|i| {
+            let key = format!("k{:02}", i * 2).into_bytes();
+            let value = (i % 5 != 0).then(|| format!("value-{i}").into_bytes());
+            (key, value)
+        })
+        .collect()
+}
+
+fn build(disk: &mut SimDisk, block_size: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let e = entries();
+    let refs = e.iter().map(|(k, v)| (k.as_slice(), v.as_deref()));
+    sstable::write_with_block_size(disk, "t", refs, block_size).unwrap();
+    e
+}
+
+#[test]
+fn every_key_found_and_gaps_missing() {
+    for block_size in [1, 64, sstable::BLOCK_SIZE] {
+        let mut disk = SimDisk::default();
+        let e = build(&mut disk, block_size);
+        let t = Table::open(&disk, "t").unwrap();
+        for (k, v) in &e {
+            assert_eq!(
+                t.get(k).unwrap(),
+                Some(v.clone()),
+                "block size {block_size}"
+            );
+        }
+        for missing in [b"a".as_slice(), b"k01", b"k77", b"k79", b"z"] {
+            assert_eq!(t.get(missing).unwrap(), None, "block size {block_size}");
+        }
+    }
+}
+
+#[test]
+fn empty_table() {
+    let mut disk = SimDisk::default();
+    sstable::write(&mut disk, "t", []).unwrap();
+    assert_eq!(Table::open(&disk, "t").unwrap().get(b"k").unwrap(), None);
+}
+
+#[test]
+fn rejects_unsorted_keys() {
+    let mut disk = SimDisk::default();
+    let unsorted = [(b"b".as_slice(), None), (b"a".as_slice(), None)];
+    assert!(sstable::write(&mut disk, "t", unsorted).is_err());
+    let duplicate = [(b"a".as_slice(), None), (b"a".as_slice(), None)];
+    assert!(sstable::write(&mut disk, "u", duplicate).is_err());
+}
+
+/// D7: read corruption must be detected, never silently returned. Flip each bit
+/// of the file in turn: either `open` fails, or every lookup errors or answers
+/// exactly as the clean table would.
+#[test]
+fn any_bit_flip_is_detected() {
+    let mut disk = SimDisk::default();
+    let e = build(&mut disk, 64);
+    let clean = disk.read("t").unwrap();
+    let probes: Vec<&[u8]> = e
+        .iter()
+        .map(|(k, _)| k.as_slice())
+        .chain([b"k01".as_slice(), b"z"])
+        .collect();
+    let want: Vec<_> = {
+        let t = Table::open(&disk, "t").unwrap();
+        probes.iter().map(|k| t.get(k).unwrap()).collect()
+    };
+    for bit in 0..clean.len() * 8 {
+        let mut bytes = clean.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        disk.truncate("t", 0).unwrap();
+        disk.append("t", &bytes).unwrap();
+        let Ok(t) = Table::open(&disk, "t") else {
+            continue;
+        };
+        for (k, w) in probes.iter().zip(&want) {
+            if let Ok(got) = t.get(k) {
+                assert_eq!(&got, w, "bit {bit} flipped, key {k:?} read wrong");
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_file_is_rejected() {
+    let mut disk = SimDisk::default();
+    build(&mut disk, 64);
+    let len = disk.read("t").unwrap().len() as u64;
+    for keep in [0, 10, len / 2, len - 1] {
+        let mut d = SimDisk::default();
+        d.append("t", &disk.read("t").unwrap()[..keep as usize])
+            .unwrap();
+        assert!(Table::open(&d, "t").is_err(), "kept {keep} of {len} bytes");
+    }
+}

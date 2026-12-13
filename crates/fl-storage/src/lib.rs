@@ -1,6 +1,7 @@
-//! Storage engine (D4). Today: WAL plus an in-memory memtable.
-//! SSTables, the MANIFEST and compaction come next.
+//! Storage engine (D4). Today: WAL, an in-memory memtable and SSTables.
+//! Flushing, the MANIFEST and compaction come next.
 
+pub mod sstable;
 pub mod wal;
 
 use fl_env::Disk;
