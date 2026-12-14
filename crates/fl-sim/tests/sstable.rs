@@ -100,3 +100,29 @@ fn truncated_file_is_rejected() {
         assert!(Table::open(&d, "t").is_err(), "kept {keep} of {len} bytes");
     }
 }
+
+/// The filter answers most absent keys before any block is read. To see that,
+/// wreck every data block: a lookup that reaches a block now errors, so each
+/// clean `None` was the filter's doing.
+#[test]
+fn filter_answers_absent_keys_without_reading_blocks() {
+    let mut disk = SimDisk::default();
+    let e = build(&mut disk, 64);
+    let mut bytes = disk.read("t").unwrap();
+    let footer = bytes.len() - 28;
+    let data_end = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap()) as usize;
+    bytes[..data_end].iter_mut().for_each(|b| *b ^= 0xff);
+    disk.truncate("t", 0).unwrap();
+    disk.append("t", &bytes).unwrap();
+    let t = Table::open(&disk, "t").unwrap();
+
+    for (k, _) in &e {
+        assert!(t.get(k).is_err(), "present key {k:?} must reach its block");
+    }
+    let absent = (0..1000).map(|i| format!("absent-{i}").into_bytes());
+    let skipped = absent.filter(|k| matches!(t.get(k), Ok(None))).count();
+    assert!(
+        skipped >= 970,
+        "filter skipped only {skipped} of 1000 block reads"
+    );
+}

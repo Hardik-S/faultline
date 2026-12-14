@@ -2,24 +2,27 @@
 //!
 //! Layout:
 //! ```text
-//! data block 0 | data block 1 | ... | index | footer
+//! data block 0 | data block 1 | ... | index | bloom filter | footer
 //! ```
 //! - A data block holds whole entries, sorted by key, and is cut once it reaches
 //!   `BLOCK_SIZE`. Entry: `klen: u32 LE | key | tag: u8`, then for a put `vlen: u32 LE | value`.
 //!   Tag 1 is a tombstone: the key was deleted, and older tables must not be consulted.
 //! - The index is sparse, one entry per block: `klen: u32 LE | last key | offset: u64 LE |
 //!   len: u32 LE | crc32c(block): u32 LE`.
-//! - Footer (24 bytes): `index offset: u64 LE | index len: u32 LE | crc32c(index): u32 LE | MAGIC: u64 LE`.
+//! - The bloom filter covers every key, tombstones included (see `bloom`).
+//! - Footer (28 bytes): `index offset: u64 LE | index len: u32 LE | filter len: u32 LE |
+//!   crc32c(index | filter): u32 LE | MAGIC: u64 LE`.
 //!
 //! Every byte is under a checksum or the magic, so corruption is reported as an
 //! error, never returned as data (D7).
 
+use crate::bloom;
 use fl_env::Disk;
 use std::io;
 
 pub const BLOCK_SIZE: usize = 4096;
-const MAGIC: u64 = 0x6661_756c_746c_6e31; // "faultln1"
-const FOOTER: usize = 24;
+const MAGIC: u64 = 0x6661_756c_746c_6e32; // "faultln2": v1 had no filter
+const FOOTER: usize = 28;
 
 /// `None` is a tombstone.
 pub type Value = Option<Vec<u8>>;
@@ -43,6 +46,7 @@ pub fn write_with_block_size<'a>(
     let mut out = Vec::new();
     let mut index = Vec::new();
     let mut block = Vec::new();
+    let mut hashes = Vec::new();
     let mut last: Option<&[u8]> = None;
     for (key, value) in entries {
         if last.is_some_and(|l| l >= key) {
@@ -56,6 +60,7 @@ pub fn write_with_block_size<'a>(
             }
             None => block.push(1),
         }
+        hashes.push(bloom::hash(key));
         last = Some(key);
         if block.len() >= block_size {
             finish_block(&mut out, &mut index, &mut block, key)?;
@@ -65,11 +70,16 @@ pub fn write_with_block_size<'a>(
         finish_block(&mut out, &mut index, &mut block, key)?;
     }
     let index_offset = out.len() as u64;
+    let filter = bloom::build(&hashes);
     let index_len = u32::try_from(index.len()).map_err(|_| invalid_input("index over 4 GiB"))?;
+    let filter_len = u32::try_from(filter.len()).map_err(|_| invalid_input("filter over 4 GiB"))?;
     out.extend_from_slice(&index);
+    out.extend_from_slice(&filter);
+    let meta_crc = crc32c::crc32c(&out[index_offset as usize..]);
     out.extend_from_slice(&index_offset.to_le_bytes());
     out.extend_from_slice(&index_len.to_le_bytes());
-    out.extend_from_slice(&crc32c::crc32c(&index).to_le_bytes());
+    out.extend_from_slice(&filter_len.to_le_bytes());
+    out.extend_from_slice(&meta_crc.to_le_bytes());
     out.extend_from_slice(&MAGIC.to_le_bytes());
     disk.append(file, &out)?;
     disk.sync(file)
@@ -102,10 +112,13 @@ pub struct Table {
     // files. Add a ranged read to `Disk` when tables outgrow RAM.
     buf: Vec<u8>,
     index: Vec<BlockHandle>,
+    /// Where the filter sits in `buf`.
+    filter: std::ops::Range<usize>,
 }
 
 impl Table {
-    /// Checks the footer and the index checksum. Block checksums are checked on each read.
+    /// Checks the footer and the checksum over the index and filter. Block
+    /// checksums are checked on each read.
     pub fn open(disk: &dyn Disk, file: &str) -> io::Result<Table> {
         let buf = disk.read(file)?;
         let bad = || corrupt(file);
@@ -114,25 +127,36 @@ impl Table {
             .checked_sub(FOOTER)
             .map(|at| &buf[at..])
             .ok_or_else(bad)?;
-        if u64_at(footer, 16) != MAGIC {
+        if u64_at(footer, 20) != MAGIC {
             return Err(bad());
         }
         let index_offset = usize::try_from(u64_at(footer, 0)).map_err(|_| bad())?;
-        let index_len = u32_at(footer, 8) as usize;
-        let raw = index_offset
-            .checked_add(index_len)
-            .filter(|&end| end <= buf.len() - FOOTER)
-            .map(|end| &buf[index_offset..end])
+        let index_end = index_offset
+            .checked_add(u32_at(footer, 8) as usize)
             .ok_or_else(bad)?;
-        if crc32c::crc32c(raw) != u32_at(footer, 12) {
+        let filter_end = index_end
+            .checked_add(u32_at(footer, 12) as usize)
+            .ok_or_else(bad)?;
+        // The filter must end exactly where the footer starts.
+        if filter_end != buf.len() - FOOTER {
             return Err(bad());
         }
-        let index = decode_index(raw, index_offset).ok_or_else(bad)?;
-        Ok(Table { buf, index })
+        if crc32c::crc32c(&buf[index_offset..filter_end]) != u32_at(footer, 16) {
+            return Err(bad());
+        }
+        let index = decode_index(&buf[index_offset..index_end], index_offset).ok_or_else(bad)?;
+        Ok(Table {
+            buf,
+            index,
+            filter: index_end..filter_end,
+        })
     }
 
     /// `None` if the key isn't in this table; `Some(None)` if it was deleted here.
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Value>> {
+        if !bloom::may_contain(&self.buf[self.filter.clone()], key) {
+            return Ok(None);
+        }
         // Blocks are sorted, so the only block that can hold `key` is the first
         // whose last key is >= it.
         let i = self.index.partition_point(|b| b.last_key.as_slice() < key);
