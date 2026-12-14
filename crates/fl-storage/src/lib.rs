@@ -1,6 +1,7 @@
-//! Storage engine (D4). Today: WAL, an in-memory memtable and SSTables.
+//! Storage engine (D4). Today: WAL, an in-memory memtable, SSTables and their bloom filter.
 //! Flushing, the MANIFEST and compaction come next.
 
+pub mod bloom;
 pub mod sstable;
 pub mod wal;
 
