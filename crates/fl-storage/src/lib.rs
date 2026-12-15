@@ -2,6 +2,7 @@
 //! Flushing, the MANIFEST and compaction come next.
 
 pub mod bloom;
+pub mod manifest;
 pub mod sstable;
 pub mod wal;
 
