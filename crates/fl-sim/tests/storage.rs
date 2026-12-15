@@ -63,6 +63,79 @@ fn db_round_trip_and_delete() {
     db.write(&mut disk, &[Op::Delete(b"a".into())], true)
         .unwrap();
     let db = Db::open(&mut disk).unwrap();
-    assert_eq!(db.get(b"a"), None);
-    assert_eq!(db.get(b"b"), Some(b"2".as_slice()));
+    assert_eq!(db.get(b"a").unwrap(), None);
+    assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+}
+
+fn put(k: &str, v: &str) -> Op {
+    Op::Put(k.into(), v.into())
+}
+
+/// A tombstone flushed into a newer table must hide the value in an older one,
+/// and the memtable must win over both.
+#[test]
+fn flushed_tables_newest_first() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+    db.write(
+        &mut disk,
+        &[put("a", "1"), put("b", "1"), put("c", "1")],
+        false,
+    )
+    .unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(&mut disk, &[Op::Delete("a".into()), put("b", "2")], false)
+        .unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(&mut disk, &[put("c", "3")], true).unwrap();
+    assert_eq!(db.table_count(), 2);
+
+    for db in [db, Db::open(&mut disk).unwrap()] {
+        assert_eq!(db.get(b"a").unwrap(), None);
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
+        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        assert_eq!(
+            all,
+            [
+                (b"b".to_vec(), b"2".to_vec()),
+                (b"c".to_vec(), b"3".to_vec())
+            ]
+        );
+    }
+    // The flushed WALs were emptied; only the live one has data.
+    assert!(disk.read("wal-0").unwrap().is_empty());
+    assert!(!disk.read("wal-2").unwrap().is_empty());
+}
+
+/// A flush that crashed before its MANIFEST record leaves junk in the next
+/// table's file. Recovery must ignore it and the next flush must replace it.
+#[test]
+fn orphan_table_from_crashed_flush_is_replaced() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open(&mut disk).unwrap();
+    db.write(&mut disk, &[put("a", "1")], true).unwrap();
+    disk.append("sst-1", b"half a table").unwrap();
+
+    let mut db = Db::open(&mut disk).unwrap();
+    assert_eq!(db.table_count(), 0);
+    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    db.flush(&mut disk).unwrap();
+    let db = Db::open(&mut disk).unwrap();
+    assert_eq!(db.table_count(), 1);
+    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+}
+
+/// The 4 MiB default flushes on its own once crossed.
+#[test]
+fn write_flushes_past_threshold() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open(&mut disk).unwrap();
+    let big = vec![7u8; fl_storage::FLUSH_BYTES / 4];
+    for i in 0..4 {
+        assert_eq!(db.table_count(), 0);
+        db.write(&mut disk, &[Op::Put(vec![i], big.clone())], false)
+            .unwrap();
+    }
+    assert_eq!(db.table_count(), 1);
 }

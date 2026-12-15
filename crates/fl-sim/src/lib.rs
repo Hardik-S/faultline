@@ -113,6 +113,9 @@ impl Env for SimEnv {
 }
 
 const STEPS: usize = 500;
+/// Small enough that the memtable flushes every few writes, so crashes land
+/// between flushes, right after them, and with many tables live.
+const FLUSH_BYTES: usize = 256;
 
 /// Random batched writes to one storage engine, with crashes. After every
 /// recovery the contents must equal the first `k` batches written, for some
@@ -124,7 +127,8 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut env = SimEnv::new(seed);
     env.disk.lying_fsync = lying_fsync;
     let fail = |step: usize, what: String| format!("seed {seed} step {step}: {what}");
-    let mut db = Db::open(&mut env.disk).map_err(|e| fail(0, e.to_string()))?;
+    let mut db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
+        .map_err(|e| fail(0, e.to_string()))?;
     let mut log: Vec<Vec<Op>> = Vec::new();
     let mut durable = 0;
     let mut trace = DefaultHasher::new();
@@ -133,9 +137,12 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
         env.now += env.rng.random_range(1_000..1_000_000);
         if env.rng.random_bool(0.05) {
             env.crash();
-            db =
-                Db::open(&mut env.disk).map_err(|e| fail(step, format!("recovery failed: {e}")))?;
-            let k = recovered_prefix(&log, durable, db.contents()).ok_or_else(|| {
+            db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
+                .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
+            let got = db
+                .contents()
+                .map_err(|e| fail(step, format!("read after recovery failed: {e}")))?;
+            let k = recovered_prefix(&log, durable, &got).ok_or_else(|| {
                 fail(
                     step,
                     format!(

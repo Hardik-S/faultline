@@ -179,6 +179,23 @@ impl Table {
         }
         Ok(None)
     }
+
+    /// Every entry in key order, tombstones included. Checks every block's checksum.
+    pub fn entries(&self) -> io::Result<Vec<(Vec<u8>, Value)>> {
+        let mut out = Vec::new();
+        for h in &self.index {
+            let block = &self.buf[h.offset..h.offset + h.len];
+            if crc32c::crc32c(block) != h.crc {
+                return Err(corrupt("SSTable block"));
+            }
+            let mut rest = block;
+            while !rest.is_empty() {
+                let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt("SSTable block"))?;
+                out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Bounds-checks every handle against the data region that precedes the index.

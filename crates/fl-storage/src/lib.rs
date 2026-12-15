@@ -1,5 +1,5 @@
-//! Storage engine (D4). Today: WAL, an in-memory memtable, SSTables and their bloom filter.
-//! Flushing, the MANIFEST and compaction come next.
+//! Storage engine (D4): WAL, memtable, SSTables with bloom filters, and a
+//! MANIFEST that says which tables are live. Compaction comes next.
 
 pub mod bloom;
 pub mod manifest;
@@ -7,9 +7,14 @@ pub mod sstable;
 pub mod wal;
 
 use fl_env::Disk;
+use manifest::Manifest;
+use sstable::{Table, Value};
 use std::collections::BTreeMap;
 use std::io;
 use wal::Wal;
+
+/// D4: the memtable is flushed once it holds this many bytes of keys and values.
+pub const FLUSH_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
@@ -18,18 +23,45 @@ pub enum Op {
 }
 
 pub struct Db {
+    manifest: Manifest,
     wal: Wal,
-    // ponytail: plain BTreeMap, deletes remove the key. Tombstones and the 4 MiB
-    // flush arrive with SSTables, when an older table could still hold the key.
-    mem: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// `None` is a tombstone: it must shadow the key in every older table.
+    mem: BTreeMap<Vec<u8>, Value>,
+    mem_bytes: usize,
+    flush_bytes: usize,
+    /// Oldest first, matching `manifest.tables()`.
+    tables: Vec<Table>,
+}
+
+fn wal_file(n: u64) -> String {
+    format!("wal-{n}")
+}
+
+fn table_file(n: u64) -> String {
+    format!("sst-{n}")
 }
 
 impl Db {
     pub fn open(disk: &mut dyn Disk) -> io::Result<Db> {
-        let (wal, records) = Wal::open(disk, "wal")?;
+        Db::open_with_flush_bytes(disk, FLUSH_BYTES)
+    }
+
+    /// Like `open`, with a smaller flush threshold so tests flush often.
+    pub fn open_with_flush_bytes(disk: &mut dyn Disk, flush_bytes: usize) -> io::Result<Db> {
+        let manifest = Manifest::open(disk)?;
+        let tables = manifest
+            .tables()
+            .iter()
+            .map(|&n| Table::open(disk, &table_file(n)))
+            .collect::<io::Result<_>>()?;
+        let (wal, records) = Wal::open(disk, &wal_file(manifest.log_number()))?;
         let mut db = Db {
+            manifest,
             wal,
             mem: BTreeMap::new(),
+            mem_bytes: 0,
+            flush_bytes,
+            tables,
         };
         for record in records {
             let batch = decode_batch(&record).ok_or_else(|| {
@@ -51,20 +83,78 @@ impl Db {
             self.wal.sync(disk)?;
         }
         self.apply(batch.iter().cloned());
+        if self.mem_bytes >= self.flush_bytes {
+            self.flush(disk)?;
+        }
         Ok(())
     }
 
-    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.mem.get(key).map(Vec::as_slice)
+    /// Writes the memtable to a new table and starts an empty WAL.
+    ///
+    /// Order is what makes this crash-safe: the table is synced before the
+    /// MANIFEST names it, and the WAL is switched only after the MANIFEST record
+    /// is synced. A crash anywhere before that record leaves the old WAL as the
+    /// live one, still holding every write in the memtable.
+    pub fn flush(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        let n = self.manifest.log_number() + 1;
+        let file = table_file(n);
+        // An earlier flush may have crashed after writing part of this file.
+        disk.truncate(&file, 0)?;
+        let entries = self.mem.iter().map(|(k, v)| (k.as_slice(), v.as_deref()));
+        sstable::write(disk, &file, entries)?;
+        let table = Table::open(disk, &file)?;
+        self.manifest.add(disk, n)?;
+        // Committed. The old WAL is dead; `Disk` has no delete, so empty it.
+        disk.truncate(&wal_file(n - 1), 0)?;
+        self.wal = Wal::open(disk, &wal_file(n))?.0;
+        self.tables.push(table);
+        self.mem.clear();
+        self.mem_bytes = 0;
+        Ok(())
     }
 
-    /// Every live key, for checkers.
-    pub fn contents(&self) -> &BTreeMap<Vec<u8>, Vec<u8>> {
-        &self.mem
+    /// Memtable first, then tables newest first: the first answer found is the latest.
+    pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if let Some(v) = self.mem.get(key) {
+            return Ok(v.clone());
+        }
+        for t in self.tables.iter().rev() {
+            if let Some(v) = t.get(key)? {
+                return Ok(v);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every live key, for checkers. Reads every table in full.
+    pub fn contents(&self) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
+        for t in &self.tables {
+            merged.extend(t.entries()?);
+        }
+        merged.extend(self.mem.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Ok(merged
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect())
+    }
+
+    /// Number of live tables.
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
     }
 
     fn apply(&mut self, batch: impl IntoIterator<Item = Op>) {
-        apply(&mut self.mem, batch);
+        for op in batch {
+            let (k, v) = match op {
+                Op::Put(k, v) => (k, Some(v)),
+                Op::Delete(k) => (k, None),
+            };
+            // ponytail: counts bytes added, not net change; an overwrite counts
+            // twice. Flushing a little early is harmless.
+            self.mem_bytes += k.len() + v.as_ref().map_or(0, Vec::len);
+            self.mem.insert(k, v);
+        }
     }
 }
 
