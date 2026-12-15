@@ -7,8 +7,8 @@ A Raft-replicated key-value store on its own LSM storage engine. A deterministic
 | Crate | State |
 |---|---|
 | `fl-env` | `Env` and `Disk` traits: the only way to reach time, randomness, network and disk |
-| `fl-storage` | WAL (CRC32C framing, atomic batches, torn-tail truncation), memtable, and SSTables (checksummed blocks, sparse index, footer; any flipped bit is reported, never read back as data) |
-| `fl-sim` | Seeded simulator: a crashing disk (recovery must never lose an acknowledged write) and a network whose messages go on one event queue with drop, delay and duplicate faults |
+| `fl-storage` | WAL (CRC32C framing, atomic batches, torn-tail truncation), memtable flushed to SSTables (checksummed blocks, sparse index, bloom filter; any flipped bit is reported, never read back as data), and a MANIFEST that makes a table live only once its record is synced |
+| `fl-sim` | Seeded simulator: a crashing disk, including power loss at any single disk call mid-write or mid-flush (recovery must never lose an acknowledged write) and a network whose messages go on one event queue with drop, delay and duplicate faults |
 
 Raft, the linearizability checker and the TCP server come next.
 

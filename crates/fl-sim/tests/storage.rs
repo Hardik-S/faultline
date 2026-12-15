@@ -1,6 +1,7 @@
 use fl_env::Disk;
 use fl_sim::{SimDisk, run_storage};
 use fl_storage::{Db, Op, wal::Wal};
+use rand::SeedableRng;
 
 #[test]
 fn same_seed_same_trace() {
@@ -138,4 +139,39 @@ fn write_flushes_past_threshold() {
             .unwrap();
     }
     assert_eq!(db.table_count(), 1);
+}
+
+/// Power loss at each disk call of a flush in turn, including just before and
+/// just after the MANIFEST commit: every synced write survives each time.
+#[test]
+fn power_loss_at_every_step_of_a_flush() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+    let mut died_at_least_once = false;
+    for k in 0..10 {
+        let mut disk = SimDisk::default();
+        let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+        db.write(&mut disk, &[put("a", "1"), put("b", "1")], false)
+            .unwrap();
+        db.flush(&mut disk).unwrap();
+        db.write(&mut disk, &[Op::Delete("a".into()), put("c", "2")], true)
+            .unwrap();
+        disk.die_after = Some(k);
+        let flushed = db.flush(&mut disk).is_ok();
+        died_at_least_once |= !flushed;
+        disk.crash(&mut rng);
+        let db = Db::open(&mut disk).unwrap();
+        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        assert_eq!(
+            all,
+            [
+                (b"b".to_vec(), b"1".to_vec()),
+                (b"c".to_vec(), b"2".to_vec())
+            ],
+            "power lost after {k} disk calls"
+        );
+        if flushed {
+            assert_eq!(db.table_count(), 2);
+        }
+    }
+    assert!(died_at_least_once);
 }

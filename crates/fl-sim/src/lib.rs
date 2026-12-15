@@ -23,6 +23,10 @@ pub struct SimDisk {
     files: BTreeMap<String, File>,
     /// Fault (D7): `sync` reports success but makes nothing durable.
     pub lying_fsync: bool,
+    /// Fault (D7): the node dies after this many more appends, syncs or
+    /// truncates. Every later one fails, as if power went out mid-call,
+    /// until `crash` brings the node back.
+    pub die_after: Option<u32>,
 }
 
 impl SimDisk {
@@ -38,11 +42,28 @@ impl SimDisk {
             }
             f.synced = keep;
         }
+        self.die_after = None;
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.die_after == Some(0)
+    }
+
+    fn tick(&mut self) -> io::Result<()> {
+        match &mut self.die_after {
+            Some(0) => Err(io::Error::other("simulated power loss")),
+            Some(n) => {
+                *n -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }
 
 impl Disk for SimDisk {
     fn append(&mut self, file: &str, data: &[u8]) -> io::Result<()> {
+        self.tick()?;
         self.files
             .entry(file.into())
             .or_default()
@@ -52,6 +73,7 @@ impl Disk for SimDisk {
     }
 
     fn sync(&mut self, file: &str) -> io::Result<()> {
+        self.tick()?;
         let f = self.files.entry(file.into()).or_default();
         if !self.lying_fsync {
             f.synced = f.data.len();
@@ -68,6 +90,7 @@ impl Disk for SimDisk {
     }
 
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
+        self.tick()?;
         let f = self.files.entry(file.into()).or_default();
         f.data.truncate(len as usize);
         f.synced = f.synced.min(f.data.len());
@@ -117,7 +140,9 @@ const STEPS: usize = 500;
 /// between flushes, right after them, and with many tables live.
 const FLUSH_BYTES: usize = 256;
 
-/// Random batched writes to one storage engine, with crashes. After every
+/// Random batched writes to one storage engine, with crashes between writes and
+/// in the middle of them, at any disk operation of the write or of the flush it
+/// triggers. After every
 /// recovery the contents must equal the first `k` batches written, for some
 /// `k` at least the number of batches acknowledged as synced: nothing
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
@@ -135,7 +160,42 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
 
     for step in 0..STEPS {
         env.now += env.rng.random_range(1_000..1_000_000);
-        if env.rng.random_bool(0.05) {
+        let crashed = if env.rng.random_bool(0.05) {
+            true
+        } else {
+            let batch: Vec<Op> = (0..env.rng.random_range(1..=4))
+                .map(|_| {
+                    let key = format!("k{}", env.rng.random_range(0..16)).into_bytes();
+                    if env.rng.random_bool(0.8) {
+                        Op::Put(key, env.rng.random::<u32>().to_le_bytes().to_vec())
+                    } else {
+                        Op::Delete(key)
+                    }
+                })
+                .collect();
+            let sync = env.rng.random_bool(0.3);
+            if env.rng.random_bool(0.1) {
+                // A write plus a flush is at most 8 disk calls.
+                env.disk.die_after = Some(env.rng.random_range(0..8));
+            }
+            let result = db.write(&mut env.disk, &batch, sync);
+            ("write", env.now, &batch, sync, result.is_ok()).hash(&mut trace);
+            // Logged even if the write failed: it may have reached the disk, so
+            // recovery may or may not show it, but never ahead of older batches.
+            log.push(batch);
+            match result {
+                Ok(()) => {
+                    env.disk.die_after = None;
+                    if sync {
+                        durable = log.len();
+                    }
+                    false
+                }
+                Err(_) if env.disk.is_dead() => true,
+                Err(e) => return Err(fail(step, e.to_string())),
+            }
+        };
+        if crashed {
             env.crash();
             db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
                 .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
@@ -154,25 +214,6 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             log.truncate(k);
             durable = k;
             ("crash", env.now, k).hash(&mut trace);
-        } else {
-            let batch: Vec<Op> = (0..env.rng.random_range(1..=4))
-                .map(|_| {
-                    let key = format!("k{}", env.rng.random_range(0..16)).into_bytes();
-                    if env.rng.random_bool(0.8) {
-                        Op::Put(key, env.rng.random::<u32>().to_le_bytes().to_vec())
-                    } else {
-                        Op::Delete(key)
-                    }
-                })
-                .collect();
-            let sync = env.rng.random_bool(0.3);
-            db.write(&mut env.disk, &batch, sync)
-                .map_err(|e| fail(step, e.to_string()))?;
-            ("write", env.now, &batch, sync).hash(&mut trace);
-            log.push(batch);
-            if sync {
-                durable = log.len();
-            }
         }
     }
     Ok(trace.finish())
