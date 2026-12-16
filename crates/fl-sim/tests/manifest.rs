@@ -41,6 +41,39 @@ fn torn_last_record_is_dropped() {
 fn well_framed_garbage_is_an_error() {
     let mut disk = SimDisk::default();
     let (log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
-    log.append(&mut disk, b"not eight").unwrap();
+    log.append(&mut disk, b"not two u64s").unwrap();
     assert!(Manifest::open(&mut disk).is_err());
+}
+
+/// A compaction's edit puts the merged table where its inputs were (the list
+/// is ordered by data age, not number) and leaves the WAL number alone.
+#[test]
+fn replace_keeps_position_and_wal() {
+    let mut disk = SimDisk::default();
+    let mut m = Manifest::open(&mut disk).unwrap();
+    for n in 1..=4 {
+        m.add(&mut disk, n).unwrap();
+    }
+    m.replace(&mut disk, 5, &[2, 3]).unwrap();
+    for m in [m, Manifest::open(&mut disk).unwrap()] {
+        assert_eq!(m.tables(), [1, 5, 4]);
+        assert_eq!(m.log_number(), 4);
+        assert_eq!(m.next_number(), 6);
+    }
+}
+
+/// Removing tables that aren't a live, adjacent run would lose or resurrect
+/// data, so it is refused and nothing is written.
+#[test]
+fn replace_rejects_bad_runs() {
+    let mut disk = SimDisk::default();
+    let mut m = Manifest::open(&mut disk).unwrap();
+    for n in 1..=3 {
+        m.add(&mut disk, n).unwrap();
+    }
+    assert!(m.replace(&mut disk, 4, &[1, 3]).is_err(), "not adjacent");
+    assert!(m.replace(&mut disk, 4, &[3, 2]).is_err(), "wrong order");
+    assert!(m.replace(&mut disk, 4, &[9]).is_err(), "not live");
+    assert!(m.replace(&mut disk, 3, &[1]).is_err(), "number reused");
+    assert_eq!(Manifest::open(&mut disk).unwrap().tables(), [1, 2, 3]);
 }

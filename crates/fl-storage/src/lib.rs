@@ -96,7 +96,8 @@ impl Db {
     /// is synced. A crash anywhere before that record leaves the old WAL as the
     /// live one, still holding every write in the memtable.
     pub fn flush(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
-        let n = self.manifest.log_number() + 1;
+        let old_wal = self.manifest.log_number();
+        let n = self.manifest.next_number();
         let file = table_file(n);
         // An earlier flush may have crashed after writing part of this file.
         disk.truncate(&file, 0)?;
@@ -105,7 +106,7 @@ impl Db {
         let table = Table::open(disk, &file)?;
         self.manifest.add(disk, n)?;
         // Committed. The old WAL is dead; `Disk` has no delete, so empty it.
-        disk.truncate(&wal_file(n - 1), 0)?;
+        disk.truncate(&wal_file(old_wal), 0)?;
         self.wal = Wal::open(disk, &wal_file(n))?.0;
         self.tables.push(table);
         self.mem.clear();
