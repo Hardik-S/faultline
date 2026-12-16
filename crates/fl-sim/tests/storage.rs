@@ -175,3 +175,67 @@ fn power_loss_at_every_step_of_a_flush() {
     }
     assert!(died_at_least_once);
 }
+
+fn table_keys(disk: &SimDisk, n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    fl_storage::sstable::Table::open(disk, &format!("sst-{n}"))
+        .unwrap()
+        .entries()
+        .unwrap()
+}
+
+/// A tombstone must survive a compaction that leaves an older table out, or the
+/// deleted value in that table comes back. Once the oldest table is merged in,
+/// nothing older can hold the key and the tombstone is dropped.
+#[test]
+fn compaction_keeps_tombstones_until_the_oldest_table() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+    for batch in [
+        vec![put("a", "1"), put("b", "1")],
+        vec![Op::Delete("a".into()), put("b", "2")],
+        vec![put("c", "3")],
+    ] {
+        db.write(&mut disk, &batch, true).unwrap();
+        db.flush(&mut disk).unwrap();
+    }
+    let expect = [
+        (b"b".to_vec(), b"2".to_vec()),
+        (b"c".to_vec(), b"3".to_vec()),
+    ];
+
+    db.compact(&mut disk, 1..3).unwrap(); // tables 2 and 3 become table 4
+    assert_eq!(db.table_count(), 2);
+    assert!(table_keys(&disk, 4).contains(&(b"a".to_vec(), None)));
+    assert!(disk.read("sst-2").unwrap().is_empty(), "inputs are emptied");
+    let mut db = Db::open(&mut disk).unwrap();
+    assert_eq!(db.get(b"a").unwrap(), None);
+    assert_eq!(
+        db.contents().unwrap().into_iter().collect::<Vec<_>>(),
+        expect
+    );
+
+    db.compact(&mut disk, 0..2).unwrap(); // tables 1 and 4 become table 5
+    assert_eq!(db.table_count(), 1);
+    assert!(table_keys(&disk, 5).iter().all(|(k, _)| k != b"a"));
+    let db = Db::open(&mut disk).unwrap();
+    assert_eq!(
+        db.contents().unwrap().into_iter().collect::<Vec<_>>(),
+        expect
+    );
+}
+
+/// Writes after a compaction still go to the same WAL and survive a reopen.
+#[test]
+fn compaction_keeps_the_live_wal() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+    for v in ["1", "2"] {
+        db.write(&mut disk, &[put("a", v)], true).unwrap();
+        db.flush(&mut disk).unwrap();
+    }
+    db.write(&mut disk, &[put("b", "unflushed")], true).unwrap();
+    db.compact(&mut disk, 0..2).unwrap();
+    let db = Db::open(&mut disk).unwrap();
+    assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(db.get(b"b").unwrap(), Some(b"unflushed".to_vec()));
+}

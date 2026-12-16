@@ -1,5 +1,5 @@
 //! Storage engine (D4): WAL, memtable, SSTables with bloom filters, and a
-//! MANIFEST that says which tables are live. Compaction comes next.
+//! MANIFEST that says which tables are live, and compaction that merges tables.
 
 pub mod bloom;
 pub mod manifest;
@@ -11,6 +11,7 @@ use manifest::Manifest;
 use sstable::{Table, Value};
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use wal::Wal;
 
 /// D4: the memtable is flushed once it holds this many bytes of keys and values.
@@ -111,6 +112,50 @@ impl Db {
         self.tables.push(table);
         self.mem.clear();
         self.mem_bytes = 0;
+        Ok(())
+    }
+
+    /// Merges the adjacent live tables `range` (positions in the live list,
+    /// oldest first) into one new table that takes their place.
+    ///
+    /// Tombstones are dropped only when `range` starts at the oldest table:
+    /// otherwise a table older than the range may still hold the key, and
+    /// dropping its tombstone would bring the deleted value back.
+    ///
+    /// Crash-safe like `flush`: the merged table is synced before the MANIFEST
+    /// edit that swaps it in, and the inputs are emptied only after that edit.
+    pub fn compact(&mut self, disk: &mut dyn Disk, range: Range<usize>) -> io::Result<()> {
+        if range.len() < 2 || range.end > self.tables.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "compaction needs at least two live tables",
+            ));
+        }
+        // Oldest first, so a newer table's entry overwrites an older one's.
+        // ponytail: merges in memory, which is fine while `Table` already holds
+        // whole files in memory; stream a k-way merge once tables outgrow RAM.
+        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
+        for t in &self.tables[range.clone()] {
+            merged.extend(t.entries()?);
+        }
+        let keep_tombstones = range.start > 0;
+        let n = self.manifest.next_number();
+        let file = table_file(n);
+        // A compaction that crashed before its MANIFEST edit may have left part of this file.
+        disk.truncate(&file, 0)?;
+        let entries = merged
+            .iter()
+            .filter(|(_, v)| keep_tombstones || v.is_some())
+            .map(|(k, v)| (k.as_slice(), v.as_deref()));
+        sstable::write(disk, &file, entries)?;
+        let table = Table::open(disk, &file)?;
+        let inputs = self.manifest.tables()[range.clone()].to_vec();
+        self.manifest.replace(disk, n, &inputs)?;
+        self.tables.splice(range, [table]);
+        // Committed. The inputs are dead; `Disk` has no delete, so empty them.
+        for t in inputs {
+            disk.truncate(&table_file(t), 0)?;
+        }
         Ok(())
     }
 
