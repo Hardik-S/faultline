@@ -9,3 +9,6 @@ fl-env.workspace = true
 fl-storage.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+
+[dev-dependencies]
+fl-raft.workspace = true

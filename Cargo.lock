@@ -25,10 +25,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl-raft"
+version = "0.1.0"
+dependencies = [
+ "fl-env",
+ "fl-storage",
+]
+
+[[package]]
 name = "fl-sim"
 version = "0.1.0"
 dependencies = [
  "fl-env",
+ "fl-raft",
  "fl-storage",
  "rand",
  "rand_chacha",

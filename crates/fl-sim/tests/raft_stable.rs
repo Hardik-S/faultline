@@ -1,0 +1,64 @@
+use fl_env::Disk;
+use fl_raft::stable::{FILE, HardState, Stable};
+use fl_sim::SimDisk;
+use rand::SeedableRng;
+
+fn hs(term: u64, voted_for: Option<u32>) -> HardState {
+    HardState { term, voted_for }
+}
+
+#[test]
+fn survives_a_crash_once_set_returns() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3);
+    let mut disk = SimDisk::default();
+    let mut s = Stable::open(&mut disk).unwrap();
+    assert_eq!(s.state(), hs(0, None));
+    s.set(&mut disk, hs(1, None)).unwrap();
+    s.set(&mut disk, hs(1, Some(2))).unwrap();
+    s.set(&mut disk, hs(3, Some(0))).unwrap();
+    for _ in 0..20 {
+        disk.crash(&mut rng);
+        assert_eq!(Stable::open(&mut disk).unwrap().state(), hs(3, Some(0)));
+    }
+}
+
+/// The two moves that would let a node elect two leaders in one term.
+#[test]
+fn refuses_to_go_back_or_vote_twice() {
+    let mut disk = SimDisk::default();
+    let mut s = Stable::open(&mut disk).unwrap();
+    s.set(&mut disk, hs(5, Some(1))).unwrap();
+    assert!(s.set(&mut disk, hs(5, Some(2))).is_err(), "second vote");
+    assert!(s.set(&mut disk, hs(5, None)).is_err(), "vote forgotten");
+    assert!(s.set(&mut disk, hs(4, None)).is_err(), "term went back");
+    s.set(&mut disk, hs(5, Some(1))).unwrap(); // no change is fine
+    s.set(&mut disk, hs(6, None)).unwrap();
+    assert_eq!(Stable::open(&mut disk).unwrap().state(), hs(6, None));
+}
+
+/// A torn last record falls back to the state before it, which is what the
+/// node had promised so far.
+#[test]
+fn torn_last_record_falls_back() {
+    let mut disk = SimDisk::default();
+    let mut s = Stable::open(&mut disk).unwrap();
+    s.set(&mut disk, hs(2, Some(1))).unwrap();
+    s.set(&mut disk, hs(3, None)).unwrap();
+    let len = disk.read(FILE).unwrap().len() as u64;
+    disk.truncate(FILE, len - 1).unwrap();
+    assert_eq!(Stable::open(&mut disk).unwrap().state(), hs(2, Some(1)));
+}
+
+/// A well-framed record that changes the vote within a term is corruption.
+#[test]
+fn well_framed_second_vote_is_an_error() {
+    let mut disk = SimDisk::default();
+    let (log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
+    for voted in [1u32, 2] {
+        let mut r = 7u64.to_le_bytes().to_vec();
+        r.push(1);
+        r.extend_from_slice(&voted.to_le_bytes());
+        log.append(&mut disk, &r).unwrap();
+    }
+    assert!(Stable::open(&mut disk).is_err());
+}

@@ -9,6 +9,7 @@ license = "MIT"
 [workspace.dependencies]
 fl-env = { path = "crates/fl-env" }
 fl-storage = { path = "crates/fl-storage" }
+fl-raft = { path = "crates/fl-raft" }
 crc32c = "0.6"
 # No OS entropy (and so no thread_rng) anywhere: every random choice comes from the seed (D3).
 rand = { version = "0.9", default-features = false, features = ["std"] }
