@@ -239,3 +239,33 @@ fn compaction_keeps_the_live_wal() {
     assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
     assert_eq!(db.get(b"b").unwrap(), Some(b"unflushed".to_vec()));
 }
+
+/// Without compaction every flush adds a table for good. With size tiers the
+/// count stays near `3 * log4(flushes)`, and nothing written is lost.
+#[test]
+fn tiered_compaction_bounds_the_table_count() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, 256).unwrap();
+    let mut model = std::collections::BTreeMap::new();
+    let mut most = 0;
+    for i in 0..3000u32 {
+        let op = if i % 7 == 6 {
+            Op::Delete(format!("key{:05}", i / 2).into())
+        } else {
+            put(&format!("key{i:05}"), &format!("value{i}"))
+        };
+        fl_storage::apply(&mut model, [op.clone()]);
+        db.write(&mut disk, &[op], false).unwrap();
+        most = most.max(db.table_count());
+    }
+    // Every flush and every compaction takes one table number: about 170
+    // flushes and 55 compactions here, so ~170 tables without compaction.
+    let numbers = fl_storage::manifest::Manifest::open(&mut disk)
+        .unwrap()
+        .next_number()
+        - 1;
+    assert!(numbers > 200, "only {numbers} flushes and compactions");
+    assert!(most <= 12, "{most} tables live at once");
+    assert_eq!(db.contents().unwrap(), model);
+    assert_eq!(Db::open(&mut disk).unwrap().contents().unwrap(), model);
+}

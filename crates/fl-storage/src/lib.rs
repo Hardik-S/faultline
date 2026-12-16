@@ -17,6 +17,10 @@ use wal::Wal;
 /// D4: the memtable is flushed once it holds this many bytes of keys and values.
 pub const FLUSH_BYTES: usize = 4 << 20;
 
+/// D4, size-tiered compaction: once this many adjacent tables are within 2x of
+/// each other in size, they are merged into one.
+pub const TIER: usize = 4;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Put(Vec<u8>, Vec<u8>),
@@ -86,6 +90,7 @@ impl Db {
         self.apply(batch.iter().cloned());
         if self.mem_bytes >= self.flush_bytes {
             self.flush(disk)?;
+            self.compact_tiers(disk)?;
         }
         Ok(())
     }
@@ -155,6 +160,21 @@ impl Db {
         // Committed. The inputs are dead; `Disk` has no delete, so empty them.
         for t in inputs {
             disk.truncate(&table_file(t), 0)?;
+        }
+        Ok(())
+    }
+
+    /// Merges tiers until no `TIER` adjacent tables are of similar size. Each
+    /// merge makes a table about `TIER` times bigger, so the tables form tiers
+    /// and their count grows with the log of the data written, not linearly.
+    fn compact_tiers(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        // Newest first: fresh flushes are the small tables that pile up.
+        while let Some(start) = self.tables.windows(TIER).rposition(|w| {
+            let min = w.iter().map(Table::size).min().unwrap_or(0);
+            let max = w.iter().map(Table::size).max().unwrap_or(0);
+            max <= 2 * min
+        }) {
+            self.compact(disk, start..start + TIER)?;
         }
         Ok(())
     }

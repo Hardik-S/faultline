@@ -152,6 +152,11 @@ impl Table {
         })
     }
 
+    /// Bytes on disk.
+    pub fn size(&self) -> usize {
+        self.buf.len()
+    }
+
     /// `None` if the key isn't in this table; `Some(None)` if it was deleted here.
     pub fn get(&self, key: &[u8]) -> io::Result<Option<Value>> {
         if !bloom::may_contain(&self.buf[self.filter.clone()], key) {
