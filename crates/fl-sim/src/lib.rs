@@ -2,6 +2,7 @@
 //! choice, so a seed replays the same run byte for byte.
 
 pub mod net;
+pub mod raft;
 
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use fl_storage::{Db, Op};

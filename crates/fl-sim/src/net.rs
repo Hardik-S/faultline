@@ -87,6 +87,11 @@ impl Net {
         Some((at, msg))
     }
 
+    /// When the next message arrives, if any is in flight.
+    pub fn next_at(&self) -> Option<Nanos> {
+        self.queue.first_key_value().map(|(&(at, _), _)| at)
+    }
+
     pub fn in_flight(&self) -> usize {
         self.queue.len()
     }

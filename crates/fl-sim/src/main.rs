@@ -1,4 +1,6 @@
-//! `fl-sim --seeds A..B [--lying-fsync]`: runs each seed, prints the failing ones, exits 1 if any failed.
+//! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES]`: runs each seed of the
+//! storage crash campaign, or with `--raft` the election campaign on a cluster
+//! of that many nodes, prints the failing seeds, and exits 1 if any failed.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,8 +17,13 @@ fn main() {
     );
     let lying = args.iter().any(|a| a == "--lying-fsync");
 
+    let raft: Option<u32> = flag("--raft").map(|n| n.parse().expect("--raft takes a node count"));
+
     let failed: Vec<String> = (a..b)
-        .filter_map(|s| fl_sim::run_storage(s, lying).err())
+        .filter_map(|s| match raft {
+            Some(n) => fl_sim::raft::run_election(s, n, lying).err(),
+            None => fl_sim::run_storage(s, lying).err(),
+        })
         .collect();
     for f in &failed {
         println!("{f}");

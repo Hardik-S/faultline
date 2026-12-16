@@ -17,3 +17,5 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: cargo run --release -p fl-sim -- --seeds 0..2000
+      - run: cargo run --release -p fl-sim -- --raft 3 --seeds 0..2000
+      - run: cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000
