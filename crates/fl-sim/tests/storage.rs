@@ -269,3 +269,44 @@ fn tiered_compaction_bounds_the_table_count() {
     assert_eq!(db.contents().unwrap(), model);
     assert_eq!(Db::open(&mut disk).unwrap().contents().unwrap(), model);
 }
+
+/// Power loss at each disk call of a compaction in turn. Either the inputs or
+/// the merged table are live afterwards, never neither, so the contents never
+/// change, and a tombstone is never dropped while an older table could hold the key.
+#[test]
+fn power_loss_at_every_step_of_a_compaction() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(2);
+    let mut died = 0;
+    for k in 0..12 {
+        let mut disk = SimDisk::default();
+        let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+        for batch in [
+            vec![put("a", "1"), put("b", "1")],
+            vec![Op::Delete("a".into()), put("c", "2")],
+            vec![put("b", "3")],
+        ] {
+            db.write(&mut disk, &batch, true).unwrap();
+            db.flush(&mut disk).unwrap();
+        }
+        disk.die_after = Some(k);
+        let compacted = db.compact(&mut disk, 1..3).is_ok();
+        died += usize::from(!compacted);
+        disk.crash(&mut rng);
+        let mut db = Db::open(&mut disk).unwrap();
+        let expect = [
+            (b"b".to_vec(), b"3".to_vec()),
+            (b"c".to_vec(), b"2".to_vec()),
+        ];
+        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        assert_eq!(all, expect, "power lost after {k} disk calls");
+        // A compaction retried after the crash must work too.
+        if db.table_count() == 3 {
+            db.compact(&mut disk, 1..3).unwrap();
+        }
+        let db = Db::open(&mut disk).unwrap();
+        assert_eq!(db.table_count(), 2);
+        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        assert_eq!(all, expect, "after retrying, power lost after {k} calls");
+    }
+    assert!(died >= 5, "power was lost in only {died} of the runs");
+}
