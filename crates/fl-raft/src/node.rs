@@ -4,10 +4,7 @@
 //! message that arrives. The node sends through `Env::send`, and syncs its
 //! term and vote (see `stable`) before sending anything that depends on them.
 
-// ponytail: no log yet, so every node's last log entry is (0, 0) and the
-// up-to-date check always passes. RequestVote already carries the fields, so
-// replication only has to fill them in.
-
+use crate::log::Log;
 use crate::stable::{HardState, Stable};
 use fl_env::{Env, Nanos, NodeId};
 use std::collections::BTreeSet;
@@ -54,6 +51,7 @@ pub enum Msg {
 pub struct Node {
     cfg: Config,
     stable: Stable,
+    log: Log,
     role: Role,
     /// Votes received in the current term, while a candidate.
     votes: BTreeSet<NodeId>,
@@ -66,9 +64,11 @@ impl Node {
     /// vote it had synced.
     pub fn open(cfg: Config, env: &mut dyn Env) -> io::Result<Node> {
         let stable = Stable::open(env.disk())?;
+        let log = Log::open(env.disk())?;
         let mut node = Node {
             cfg,
             stable,
+            log,
             role: Role::Follower,
             votes: BTreeSet::new(),
             deadline: 0,
@@ -115,8 +115,8 @@ impl Node {
             env,
             &Msg::RequestVote {
                 term,
-                last_log_index: 0,
-                last_log_term: 0,
+                last_log_index: self.log.last_index(),
+                last_log_term: self.log.last_term(),
             },
         );
         self.become_leader_if_won(env);
@@ -140,9 +140,18 @@ impl Node {
         }
         let term = self.term();
         match msg {
-            Msg::RequestVote { term: t, .. } => {
+            Msg::RequestVote {
+                term: t,
+                last_log_index,
+                last_log_term,
+            } => {
                 let voted_for = self.stable.state().voted_for;
-                let granted = t == term && voted_for.is_none_or(|v| v == from);
+                // §5.4.1: only a candidate whose log is at least as up to date
+                // as ours can win, so every leader holds every committed
+                // entry (a majority has each, and it needs a majority's votes).
+                let up_to_date = (last_log_term, last_log_index)
+                    >= (self.log.last_term(), self.log.last_index());
+                let granted = t == term && up_to_date && voted_for.is_none_or(|v| v == from);
                 if granted {
                     // Durable before the reply leaves, or a crash could let
                     // us vote again in this term.

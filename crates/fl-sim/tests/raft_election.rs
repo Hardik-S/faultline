@@ -57,3 +57,42 @@ fn messages_round_trip_and_reject_garbage() {
     assert_eq!(Msg::decode(&vote), None);
     assert_eq!(Msg::decode(&[9]), None);
 }
+
+/// §5.4.1: a vote goes only to a candidate whose last (term, index) is at
+/// least ours. Later term wins; same term, longer log wins.
+#[test]
+fn votes_only_for_an_up_to_date_log() {
+    use fl_raft::log::{Entry, Log};
+    use fl_raft::node::{Config, Node};
+    let entry = |term| Entry { term, data: vec![] };
+    let cases = [
+        ((1, 9), false), // older last term, however long
+        ((2, 1), false), // same last term, shorter
+        ((2, 2), true),  // same last term, same length
+        ((3, 1), true),  // newer last term, however short
+    ];
+    for (i, ((last_log_term, last_log_index), want)) in cases.into_iter().enumerate() {
+        let mut env = fl_sim::SimEnv::new(i as u64);
+        let mut log = Log::open(&mut env.disk).unwrap();
+        log.append(&mut env.disk, 0, &[entry(1), entry(2)]).unwrap();
+        let cfg = Config {
+            id: 0,
+            peers: vec![1, 2],
+            election_timeout: 150_000_000,
+            heartbeat: 30_000_000,
+        };
+        let mut node = Node::open(cfg, &mut env).unwrap();
+        let ask = Msg::RequestVote {
+            term: 5,
+            last_log_index,
+            last_log_term,
+        };
+        node.step(&mut env, 1, &ask.encode()).unwrap();
+        let (to, reply) = env.outbox.pop().unwrap();
+        let granted = Msg::Vote {
+            term: 5,
+            granted: want,
+        };
+        assert_eq!((to, Msg::decode(&reply).unwrap()), (1, granted), "{ask:?}");
+    }
+}
