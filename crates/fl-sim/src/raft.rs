@@ -68,7 +68,9 @@ fn config(id: NodeId, n: u32) -> Config {
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second. With `lying_fsync`, a crash
 /// can roll back a node's term, vote and log. A leader proposes a fresh value
-/// on 20% of the events it handles.
+/// on 20% of the events it handles. On 0.5% of events the partition changes:
+/// it heals, or one link is cut one way, or one node is cut off both ways,
+/// or the cluster splits in two.
 ///
 /// Returns a hash of the event trace, or the first violation.
 pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
@@ -237,6 +239,36 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
                 victim.restart_at = now + rng.random_range(MS..1_000 * MS);
                 ("crash", now).hash(&mut trace);
             }
+        }
+
+        if rng.random_bool(0.005) {
+            net.heal();
+            let kind = rng.random_range(0..4);
+            match kind {
+                0 => {} // stay healed
+                1 => {
+                    let (a, b) = (rng.random_range(0..n), rng.random_range(0..n));
+                    if a != b {
+                        net.cut(a, b);
+                    }
+                }
+                2 => {
+                    let a = rng.random_range(0..n);
+                    for b in (0..n).filter(|&b| b != a) {
+                        net.cut(a, b);
+                        net.cut(b, a);
+                    }
+                }
+                _ => {
+                    let side: Vec<bool> = (0..n).map(|_| rng.random_bool(0.5)).collect();
+                    for a in 0..n {
+                        for b in (0..n).filter(|&b| side[a as usize] != side[b as usize]) {
+                            net.cut(a, b);
+                        }
+                    }
+                }
+            }
+            ("partition", now, kind).hash(&mut trace);
         }
     }
     if leaders.is_empty() {

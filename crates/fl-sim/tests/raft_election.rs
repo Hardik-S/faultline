@@ -139,3 +139,10 @@ fn votes_only_for_an_up_to_date_log() {
         assert_eq!((to, Msg::decode(&reply).unwrap()), (1, granted), "{ask:?}");
     }
 }
+
+/// BUGS.md #1: a vote delayed past a newer term's commits elects a leader of
+/// an older term that lacks them. Raft allows it, so the check must too.
+#[test]
+fn late_vote_for_an_older_term_is_not_a_violation() {
+    run_raft(1887, 3, false).unwrap();
+}
