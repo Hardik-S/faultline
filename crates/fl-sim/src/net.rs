@@ -3,10 +3,14 @@
 //! seeded rng, so a seed fixes which messages arrive, when, and how many times.
 //! Reordering needs no fault of its own: two messages on independent delays can
 //! arrive in either order.
+//!
+//! Partitions are cut per direction, so A can reach B while B can't reach A.
+//! A cut drops messages sent across it from then on; messages already in
+//! flight still arrive, as on a real network where the cut is at a switch.
 
 use fl_env::{Nanos, NodeId};
 use rand::Rng;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
@@ -48,6 +52,8 @@ pub struct Net {
     /// Delivery time of the last message handed out. Nothing is ever delivered before it.
     now: Nanos,
     pub faults: NetFaults,
+    /// Directed links that drop everything: `(from, to)`.
+    cut: BTreeSet<(NodeId, NodeId)>,
 }
 
 impl Net {
@@ -58,13 +64,16 @@ impl Net {
             sent: 0,
             now: 0,
             faults,
+            cut: BTreeSet::new(),
         }
     }
 
     /// Puts `msg` in flight at time `now`, after applying the fault profile.
     pub fn send(&mut self, rng: &mut impl Rng, now: Nanos, msg: Message) {
         assert!(now >= self.now, "message sent from the past");
-        if rng.random_bool(self.faults.drop) {
+        // Drawn even on a cut link, so cutting one link doesn't shift every
+        // later random choice of the run.
+        if rng.random_bool(self.faults.drop) || self.cut.contains(&(msg.from, msg.to)) {
             return;
         }
         let copies = if rng.random_bool(self.faults.duplicate) {
@@ -77,6 +86,16 @@ impl Net {
             self.queue.insert((at, self.sent), msg.clone());
             self.sent += 1;
         }
+    }
+
+    /// Drops every message sent from `from` to `to` until `heal`. The other
+    /// direction is untouched.
+    pub fn cut(&mut self, from: NodeId, to: NodeId) {
+        self.cut.insert((from, to));
+    }
+
+    pub fn heal(&mut self) {
+        self.cut.clear();
     }
 
     /// Removes the next message to arrive and returns it with its arrival time,

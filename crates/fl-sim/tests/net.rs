@@ -114,3 +114,27 @@ fn clock_is_monotonic_while_nodes_send_in_reply() {
     assert!(delivered > 100);
     assert_eq!(net.in_flight(), 0);
 }
+
+/// A cut is one-way, spares what was already in flight, and heals.
+#[test]
+fn cuts_are_one_way_and_heal() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut net = Net::new(NetFaults::default());
+    let m = |from, to, i: u32| Message {
+        from,
+        to,
+        payload: i.to_le_bytes().to_vec(),
+    };
+    net.send(&mut rng, 0, m(0, 1, 0)); // in flight before the cut
+    net.cut(0, 1);
+    net.send(&mut rng, 0, m(0, 1, 1)); // dropped
+    net.send(&mut rng, 0, m(1, 0, 2)); // other direction: delivered
+    net.send(&mut rng, 0, m(0, 2, 3)); // other link: delivered
+    net.heal();
+    net.send(&mut rng, 0, m(0, 1, 4)); // healed: delivered
+    let mut got: Vec<u32> = std::iter::from_fn(|| net.deliver())
+        .map(|(_, m)| u32::from_le_bytes(m.payload.try_into().unwrap()))
+        .collect();
+    got.sort();
+    assert_eq!(got, [0, 2, 3, 4]);
+}
