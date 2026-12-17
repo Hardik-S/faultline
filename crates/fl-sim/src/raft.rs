@@ -1,14 +1,20 @@
-//! Raft election campaign (D7, D8): a cluster on the simulated network, with
-//! nodes crashing and restarting from their disks, checked for election
-//! safety (at most one leader per term) and for electing anyone at all.
+//! Raft campaign (D7, D8): a cluster on the simulated network, with nodes
+//! crashing and restarting from their disks and values proposed on whoever
+//! leads. Checked for the Raft paper's safety properties (Figure 3):
+//! - election safety: at most one leader per term;
+//! - state machine safety: no two nodes commit different entries at one index;
+//! - leader completeness: a new leader holds every entry committed so far;
+//!
+//! and for progress: someone is elected and something commits.
 
 use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
+use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MS: Nanos = 1_000_000;
@@ -45,6 +51,8 @@ struct Slot {
     node: Option<Node>,
     /// When a crashed node comes back.
     restart_at: Nanos,
+    /// Committed entries of this node already compared with `committed`.
+    checked: u64,
 }
 
 fn config(id: NodeId, n: u32) -> Config {
@@ -59,10 +67,11 @@ fn config(id: NodeId, n: u32) -> Config {
 /// Runs an `n`-node cluster for 20 simulated seconds on a lossy network (5%
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second. With `lying_fsync`, a crash
-/// can roll back a node's term and vote.
+/// can roll back a node's term, vote and log. A leader proposes a fresh value
+/// on 20% of the events it handles.
 ///
 /// Returns a hash of the event trace, or the first violation.
-pub fn run_election(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
+pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut net = Net::new(NetFaults {
         drop: 0.05,
@@ -80,10 +89,14 @@ pub fn run_election(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String>
             },
             node: None,
             restart_at: 0,
+            checked: 0,
         })
         .collect();
     // Term -> the node that led it. Election safety: never two in one term.
     let mut leaders: BTreeMap<u64, NodeId> = BTreeMap::new();
+    // Index -> the entry committed there, as first seen on any node.
+    let mut committed: BTreeMap<u64, Entry> = BTreeMap::new();
+    let mut proposed: u64 = 0;
     let mut now = 0;
     while now < RUN {
         // Next event: a restart, a message arriving, or a node's deadline.
@@ -122,6 +135,7 @@ pub fn run_election(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String>
                 Some(node) => node.tick(&mut env),
                 None => Node::open(config(due as NodeId, n), &mut env).map(|node| {
                     slot.node = Some(node);
+                    slot.checked = 0; // the commit index restarts at 0
                 }),
             };
             ("tick", now, due).hash(&mut trace);
@@ -140,17 +154,70 @@ pub fn run_election(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String>
             );
         }
 
-        if let Some(node) = &slots[id as usize].node
+        let slot = &mut slots[id as usize];
+        if let Some(node) = slot.node.as_mut()
             && node.role() == Role::Leader
         {
             let term = node.term();
-            let first = *leaders.entry(term).or_insert(id);
-            if first != id {
-                return Err(fail(
-                    now,
-                    format!("nodes {first} and {id} both led term {term}"),
-                ));
+            match leaders.entry(term) {
+                btree_map::Entry::Occupied(first) if *first.get() != id => {
+                    let first = *first.get();
+                    return Err(fail(
+                        now,
+                        format!("nodes {first} and {id} both led term {term}"),
+                    ));
+                }
+                btree_map::Entry::Occupied(_) => {}
+                btree_map::Entry::Vacant(v) => {
+                    v.insert(id);
+                    let log = node.log();
+                    if let Some((&i, _)) = committed
+                        .iter()
+                        .find(|&(&i, e)| log.entries_from(i, 1).first() != Some(e))
+                    {
+                        return Err(fail(
+                            now,
+                            format!("node {id} leads term {term} without committed entry {i}"),
+                        ));
+                    }
+                }
             }
+            if rng.random_bool(0.2) {
+                proposed += 1;
+                let mut env = NodeEnv {
+                    now,
+                    rng: &mut rng,
+                    disk: &mut slot.disk,
+                    outbox: Vec::new(),
+                };
+                node.propose(&mut env, proposed.to_le_bytes().to_vec())
+                    .map_err(|e| fail(now, format!("node {id}: {e}")))?;
+                ("propose", now, id, proposed).hash(&mut trace);
+                for (to, payload) in env.outbox {
+                    net.send(
+                        &mut rng,
+                        now,
+                        Message {
+                            from: id,
+                            to,
+                            payload,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(node) = &slot.node {
+            for i in slot.checked + 1..=node.commit_index() {
+                let e = &node.log().entries_from(i, 1)[0];
+                let first = committed.entry(i).or_insert_with(|| e.clone());
+                if first != e {
+                    return Err(fail(
+                        now,
+                        format!("node {id} committed {e:?} at {i}, another node {first:?}"),
+                    ));
+                }
+            }
+            slot.checked = slot.checked.max(node.commit_index());
         }
 
         // Crash a random node now and then; it restarts from its disk later.
@@ -166,6 +233,9 @@ pub fn run_election(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String>
     if leaders.is_empty() {
         return Err(fail(now, "no leader was ever elected".into()));
     }
-    leaders.len().hash(&mut trace);
+    if committed.is_empty() {
+        return Err(fail(now, "nothing was ever committed".into()));
+    }
+    (leaders.len(), committed.len()).hash(&mut trace);
     Ok(trace.finish())
 }

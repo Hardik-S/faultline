@@ -1,29 +1,34 @@
 use fl_raft::log::Entry;
 use fl_raft::node::Msg;
-use fl_sim::raft::run_election;
+use fl_sim::raft::run_raft;
 
 #[test]
 fn same_seed_same_trace() {
-    assert_eq!(run_election(7, 3, false), run_election(7, 3, false));
-    assert_ne!(run_election(7, 3, false), run_election(8, 3, false));
+    assert_eq!(run_raft(7, 3, false), run_raft(7, 3, false));
+    assert_ne!(run_raft(7, 3, false), run_raft(8, 3, false));
 }
 
-/// Election safety and progress, 3 and 5 nodes, lossy network, crashes.
+/// Election safety, state machine safety, leader completeness and progress,
+/// 3 and 5 nodes, lossy network, crashes. A smoke test: CI runs the full
+/// 2,000-seed campaign in release mode.
 #[test]
-fn one_leader_per_term() {
-    for seed in 0..100 {
-        run_election(seed, 3, false).unwrap();
-        run_election(seed, 5, false).unwrap();
+fn raft_safety_holds() {
+    for seed in 0..30 {
+        run_raft(seed, 3, false).unwrap();
+        run_raft(seed, 5, false).unwrap();
     }
 }
 
-/// The checker has teeth: if a crash can roll back a node's vote, some seed
-/// elects two leaders in one term.
+/// The checks have teeth: when a crash can roll back what a node synced,
+/// seeds catch both a forgotten vote (two leaders in one term) and a
+/// forgotten log entry (a leader missing a committed entry).
 #[test]
-fn forgotten_votes_elect_two_leaders() {
-    let two = (0..200).find_map(|seed| run_election(seed, 3, true).err());
-    let two = two.expect("no seed caught a forgotten vote");
-    assert!(two.contains("both led term"), "{two}");
+fn lying_fsync_breaks_safety() {
+    let errs: Vec<String> = (0..200)
+        .filter_map(|seed| run_raft(seed, 3, true).err())
+        .collect();
+    assert!(errs.iter().any(|e| e.contains("both led term")));
+    assert!(errs.iter().any(|e| e.contains("without committed entry")));
 }
 
 #[test]

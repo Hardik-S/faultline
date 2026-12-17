@@ -1,5 +1,5 @@
 //! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES]`: runs each seed of the
-//! storage crash campaign, or with `--raft` the election campaign on a cluster
+//! storage crash campaign, or with `--raft` the Raft campaign on a cluster
 //! of that many nodes, prints the failing seeds, and exits 1 if any failed.
 
 fn main() {
@@ -21,7 +21,7 @@ fn main() {
 
     let failed: Vec<String> = (a..b)
         .filter_map(|s| match raft {
-            Some(n) => fl_sim::raft::run_election(s, n, lying).err(),
+            Some(n) => fl_sim::raft::run_raft(s, n, lying).err(),
             None => fl_sim::run_storage(s, lying).err(),
         })
         .collect();
