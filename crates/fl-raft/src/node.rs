@@ -1,14 +1,19 @@
-//! Leader election (Raft paper, Figure 2 and §5.2).
+//! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4).
 //!
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
-//! term and vote (see `stable`) before sending anything that depends on them.
+//! term, vote (see `stable`) and log (see `log`) before sending anything that
+//! depends on them.
 
-use crate::log::Log;
+use crate::log::{Entry, Log};
 use crate::stable::{HardState, Stable};
 use fl_env::{Env, Nanos, NodeId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+
+/// Most entries one AppendEntries carries. A follower far behind catches up
+/// over several round trips instead of in one huge message.
+const MAX_BATCH: usize = 64;
 
 pub struct Config {
     pub id: NodeId,
@@ -39,13 +44,30 @@ pub enum Msg {
         term: u64,
         granted: bool,
     },
-    /// Empty AppendEntries: a heartbeat.
+    /// AppendEntries. With no entries it is a heartbeat.
     Append {
         term: u64,
+        prev_index: u64,
+        prev_term: u64,
+        /// The leader's commit index.
+        commit: u64,
+        entries: Vec<Entry>,
     },
+    /// On success, `index` is the last entry the follower now matches. On
+    /// failure, it is the highest index the leader should try as `prev` next.
     AppendAck {
         term: u64,
+        success: bool,
+        index: u64,
     },
+}
+
+/// What a leader knows about one follower's log (Figure 2's `nextIndex` and
+/// `matchIndex`).
+#[derive(Clone, Copy)]
+struct Progress {
+    next: u64,
+    matched: u64,
 }
 
 pub struct Node {
@@ -53,15 +75,20 @@ pub struct Node {
     stable: Stable,
     log: Log,
     role: Role,
+    /// Highest index known committed. Volatile: a restarted node relearns it
+    /// from the leader.
+    commit: u64,
     /// Votes received in the current term, while a candidate.
     votes: BTreeSet<NodeId>,
+    /// Per follower, while leader.
+    progress: BTreeMap<NodeId, Progress>,
     /// When to start an election, or for a leader, to send the next heartbeat.
     deadline: Nanos,
 }
 
 impl Node {
-    /// Starts (or restarts after a crash) as a follower, with the term and
-    /// vote it had synced.
+    /// Starts (or restarts after a crash) as a follower, with the term, vote
+    /// and log it had synced.
     pub fn open(cfg: Config, env: &mut dyn Env) -> io::Result<Node> {
         let stable = Stable::open(env.disk())?;
         let log = Log::open(env.disk())?;
@@ -70,7 +97,9 @@ impl Node {
             stable,
             log,
             role: Role::Follower,
+            commit: 0,
             votes: BTreeSet::new(),
+            progress: BTreeMap::new(),
             deadline: 0,
         };
         node.reset_election_timer(env);
@@ -85,8 +114,37 @@ impl Node {
         self.stable.state().term
     }
 
+    pub fn log(&self) -> &Log {
+        &self.log
+    }
+
+    pub fn commit_index(&self) -> u64 {
+        self.commit
+    }
+
     pub fn deadline(&self) -> Nanos {
         self.deadline
+    }
+
+    /// Appends `data` to the log if this node leads, and returns its index.
+    /// The entry is committed once `commit_index()` reaches that index, here
+    /// or on any later leader; it may also be lost if leadership changes first.
+    pub fn propose(&mut self, env: &mut dyn Env, data: Vec<u8>) -> io::Result<Option<u64>> {
+        if self.role != Role::Leader {
+            return Ok(None);
+        }
+        let entry = Entry {
+            term: self.term(),
+            data,
+        };
+        self.log
+            .append(env.disk(), self.log.last_index(), &[entry])?;
+        for p in self.cfg.peers.clone() {
+            self.send_append(env, p);
+        }
+        // A one-node cluster commits on its own write.
+        self.advance_commit();
+        Ok(Some(self.log.last_index()))
     }
 
     /// Call once `env.now() >= deadline()`.
@@ -95,7 +153,9 @@ impl Node {
             return Ok(());
         }
         if self.role == Role::Leader {
-            self.broadcast(env, &Msg::Append { term: self.term() });
+            for p in self.cfg.peers.clone() {
+                self.send_append(env, p);
+            }
             self.deadline = env.now() + self.cfg.heartbeat;
             return Ok(());
         }
@@ -119,8 +179,7 @@ impl Node {
                 last_log_term: self.log.last_term(),
             },
         );
-        self.become_leader_if_won(env);
-        Ok(())
+        self.become_leader_if_won(env)
     }
 
     pub fn step(&mut self, env: &mut dyn Env, from: NodeId, msg: &[u8]) -> io::Result<()> {
@@ -169,31 +228,138 @@ impl Node {
             Msg::Vote { term: t, granted } => {
                 if self.role == Role::Candidate && t == term && granted {
                     self.votes.insert(from);
-                    self.become_leader_if_won(env);
+                    self.become_leader_if_won(env)?;
                 }
             }
-            Msg::Append { term: t } => {
-                if t == term {
-                    // A leader exists for our term, so it isn't us (the
-                    // simulator checks that, so no assert here hides it).
-                    self.role = Role::Follower;
-                    self.reset_election_timer(env);
+            Msg::Append {
+                term: t,
+                prev_index,
+                prev_term,
+                commit,
+                entries,
+            } => {
+                if t < term {
+                    // A stale leader learns the newer term from this reply and steps down.
+                    let ack = Msg::AppendAck {
+                        term,
+                        success: false,
+                        index: 0,
+                    };
+                    send(env, from, &ack);
+                    return Ok(());
                 }
-                // A stale leader learns the newer term from this reply and steps down.
-                send(env, from, &Msg::AppendAck { term });
+                // A leader exists for our term, so it isn't us (the simulator
+                // checks that, so no assert here hides it).
+                self.role = Role::Follower;
+                self.reset_election_timer(env);
+                // Consistency check: we must hold the leader's entry at `prev`.
+                let ack = if self.log.term_at(prev_index) == Some(prev_term) {
+                    self.log.append(env.disk(), prev_index, &entries)?;
+                    let last_new = prev_index + entries.len() as u64;
+                    // Only as far as we know our log matches the leader's.
+                    self.commit = self.commit.max(commit.min(last_new));
+                    Msg::AppendAck {
+                        term,
+                        success: true,
+                        index: last_new,
+                    }
+                } else {
+                    // Either we're short, or `prev` conflicts: in both cases
+                    // the leader should back up to something we hold.
+                    let hint = prev_index.saturating_sub(1).min(self.log.last_index());
+                    Msg::AppendAck {
+                        term,
+                        success: false,
+                        index: hint,
+                    }
+                };
+                send(env, from, &ack);
             }
-            Msg::AppendAck { .. } => {}
+            Msg::AppendAck {
+                term: t,
+                success,
+                index,
+            } => {
+                if self.role != Role::Leader || t != term {
+                    return Ok(());
+                }
+                let Some(p) = self.progress.get_mut(&from) else {
+                    return Ok(());
+                };
+                // Acks can arrive late, twice, or out of order: never let one
+                // move `matched` back, or `next` below what is known to match.
+                if success {
+                    p.matched = p.matched.max(index);
+                    p.next = p.next.max(p.matched + 1);
+                } else {
+                    p.next = (index + 1).max(p.matched + 1);
+                }
+                let behind = p.next <= self.log.last_index();
+                self.advance_commit();
+                if behind || !success {
+                    self.send_append(env, from);
+                }
+            }
         }
         Ok(())
     }
 
-    fn become_leader_if_won(&mut self, env: &mut dyn Env) {
+    fn become_leader_if_won(&mut self, env: &mut dyn Env) -> io::Result<()> {
         let cluster = self.cfg.peers.len() + 1;
-        if self.role == Role::Candidate && self.votes.len() > cluster / 2 {
-            self.role = Role::Leader;
-            // Assert leadership at once, before any follower times out.
-            self.deadline = env.now();
+        if self.role != Role::Candidate || self.votes.len() <= cluster / 2 {
+            return Ok(());
         }
+        self.role = Role::Leader;
+        let next = self.log.last_index() + 1;
+        self.progress = self
+            .cfg
+            .peers
+            .iter()
+            .map(|&p| (p, Progress { next, matched: 0 }))
+            .collect();
+        // A no-op in our own term. Entries from earlier terms can't be
+        // committed by counting replicas (§5.4.2), so without one, a leader
+        // with no new writes would never learn what is committed.
+        self.log.append(
+            env.disk(),
+            self.log.last_index(),
+            &[Entry {
+                term: self.term(),
+                data: Vec::new(),
+            }],
+        )?;
+        // Assert leadership at once, before any follower times out.
+        self.deadline = env.now();
+        Ok(())
+    }
+
+    /// Commits the highest index a majority holds, if it is from our term.
+    fn advance_commit(&mut self) {
+        let mut matched: Vec<u64> = self.progress.values().map(|p| p.matched).collect();
+        matched.push(self.log.last_index()); // our own log is synced
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        let majority = matched[matched.len() / 2];
+        // §5.4.2 (Figure 8): an old-term entry on a majority can still be
+        // overwritten by a leader that never had it. Only an entry of our own
+        // term is safe to count, and it commits everything before it.
+        if majority > self.commit && self.log.term_at(majority) == Some(self.term()) {
+            self.commit = majority;
+        }
+    }
+
+    fn send_append(&self, env: &mut dyn Env, to: NodeId) {
+        let Some(p) = self.progress.get(&to) else {
+            return;
+        };
+        let prev_index = p.next - 1;
+        let msg = Msg::Append {
+            term: self.term(),
+            prev_index,
+            prev_term: self.log.term_at(prev_index).expect("next <= last + 1"),
+            commit: self.commit,
+            entries: self.log.entries_from(p.next, MAX_BATCH).to_vec(),
+        };
+        send(env, to, &msg);
     }
 
     fn reset_election_timer(&mut self, env: &mut dyn Env) {
@@ -213,54 +379,117 @@ fn send(env: &mut dyn Env, to: NodeId, msg: &Msg) {
 }
 
 // Wire format: `tag: u8`, then each field as `u64 LE` (a bool as 0 or 1).
+// Append then carries an entry count, and per entry `term`, `len` and `len`
+// bytes of data.
 impl Msg {
     fn term(&self) -> u64 {
         match *self {
             Msg::RequestVote { term, .. }
             | Msg::Vote { term, .. }
-            | Msg::Append { term }
-            | Msg::AppendAck { term } => term,
+            | Msg::Append { term, .. }
+            | Msg::AppendAck { term, .. } => term,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let (tag, fields): (u8, &[u64]) = match *self {
+        let (tag, fields, entries): (u8, Vec<u64>, &[Entry]) = match self {
             Msg::RequestVote {
                 term,
                 last_log_index,
                 last_log_term,
-            } => (0, &[term, last_log_index, last_log_term]),
-            Msg::Vote { term, granted } => (1, &[term, u64::from(granted)]),
-            Msg::Append { term } => (2, &[term]),
-            Msg::AppendAck { term } => (3, &[term]),
+            } => (0, vec![*term, *last_log_index, *last_log_term], &[]),
+            Msg::Vote { term, granted } => (1, vec![*term, u64::from(*granted)], &[]),
+            Msg::Append {
+                term,
+                prev_index,
+                prev_term,
+                commit,
+                entries,
+            } => {
+                let n = entries.len() as u64;
+                (2, vec![*term, *prev_index, *prev_term, *commit, n], entries)
+            }
+            Msg::AppendAck {
+                term,
+                success,
+                index,
+            } => (3, vec![*term, u64::from(*success), *index], &[]),
         };
         let mut out = vec![tag];
         for f in fields {
             out.extend_from_slice(&f.to_le_bytes());
+        }
+        for e in entries {
+            out.extend_from_slice(&e.term.to_le_bytes());
+            out.extend_from_slice(&(e.data.len() as u64).to_le_bytes());
+            out.extend_from_slice(&e.data);
         }
         out
     }
 
     pub fn decode(buf: &[u8]) -> Option<Msg> {
         let (&tag, rest) = buf.split_first()?;
-        let (words, tail) = rest.as_chunks::<8>();
-        if !tail.is_empty() {
-            return None;
-        }
-        let f: Vec<u64> = words.iter().map(|&w| u64::from_le_bytes(w)).collect();
-        Some(match (tag, f.as_slice()) {
-            (0, &[term, last_log_index, last_log_term]) => Msg::RequestVote {
-                term,
-                last_log_index,
-                last_log_term,
+        let mut r = Reader(rest);
+        let msg = match tag {
+            0 => Msg::RequestVote {
+                term: r.word()?,
+                last_log_index: r.word()?,
+                last_log_term: r.word()?,
             },
-            (1, &[term, granted @ (0 | 1)]) => Msg::Vote {
-                term,
-                granted: granted == 1,
+            1 => Msg::Vote {
+                term: r.word()?,
+                granted: r.bool()?,
             },
-            (2, &[term]) => Msg::Append { term },
-            (3, &[term]) => Msg::AppendAck { term },
+            2 => {
+                let (term, prev_index, prev_term, commit) =
+                    (r.word()?, r.word()?, r.word()?, r.word()?);
+                let mut entries = Vec::new();
+                for _ in 0..r.word()? {
+                    let term = r.word()?;
+                    let len = usize::try_from(r.word()?).ok()?;
+                    entries.push(Entry {
+                        term,
+                        data: r.take(len)?.to_vec(),
+                    });
+                }
+                Msg::Append {
+                    term,
+                    prev_index,
+                    prev_term,
+                    commit,
+                    entries,
+                }
+            }
+            3 => Msg::AppendAck {
+                term: r.word()?,
+                success: r.bool()?,
+                index: r.word()?,
+            },
             _ => return None,
-        })
+        };
+        r.0.is_empty().then_some(msg)
+    }
+}
+
+/// The unread rest of a message. Every read fails on a short buffer.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.0.split_at_checked(n)?;
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn word(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.word()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 }

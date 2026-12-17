@@ -1,3 +1,4 @@
+use fl_raft::log::Entry;
 use fl_raft::node::Msg;
 use fl_sim::raft::run_election;
 
@@ -37,8 +38,34 @@ fn messages_round_trip_and_reject_garbage() {
             term: 9,
             granted: true,
         },
-        Msg::Append { term: 1 },
-        Msg::AppendAck { term: u64::MAX },
+        Msg::Append {
+            term: 1,
+            prev_index: 0,
+            prev_term: 0,
+            commit: 0,
+            entries: vec![],
+        },
+        Msg::Append {
+            term: 4,
+            prev_index: 7,
+            prev_term: 3,
+            commit: 6,
+            entries: vec![
+                Entry {
+                    term: 4,
+                    data: b"put x".to_vec(),
+                },
+                Entry {
+                    term: 4,
+                    data: vec![],
+                },
+            ],
+        },
+        Msg::AppendAck {
+            term: u64::MAX,
+            success: true,
+            index: 9,
+        },
     ] {
         assert_eq!(Msg::decode(&m.encode()), Some(m.clone()));
         let bytes = m.encode();
@@ -56,13 +83,24 @@ fn messages_round_trip_and_reject_garbage() {
     vote[9] = 2; // `granted` must be 0 or 1
     assert_eq!(Msg::decode(&vote), None);
     assert_eq!(Msg::decode(&[9]), None);
+    // An entry count that the bytes after it don't back up.
+    let mut short = Msg::Append {
+        term: 1,
+        prev_index: 0,
+        prev_term: 0,
+        commit: 0,
+        entries: vec![],
+    }
+    .encode();
+    short[33] = 1; // the count, after the tag and four u64 fields
+    assert_eq!(Msg::decode(&short), None);
 }
 
 /// §5.4.1: a vote goes only to a candidate whose last (term, index) is at
 /// least ours. Later term wins; same term, longer log wins.
 #[test]
 fn votes_only_for_an_up_to_date_log() {
-    use fl_raft::log::{Entry, Log};
+    use fl_raft::log::Log;
     use fl_raft::node::{Config, Node};
     let entry = |term| Entry { term, data: vec![] };
     let cases = [
