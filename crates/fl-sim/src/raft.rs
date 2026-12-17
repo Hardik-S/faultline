@@ -94,8 +94,11 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
         .collect();
     // Term -> the node that led it. Election safety: never two in one term.
     let mut leaders: BTreeMap<u64, NodeId> = BTreeMap::new();
-    // Index -> the entry committed there, as first seen on any node.
-    let mut committed: BTreeMap<u64, Entry> = BTreeMap::new();
+    // Index -> the entry committed there and the term it was committed in, as
+    // first seen. A leader commits before anyone learns it from it, and the
+    // check below runs right after the leader's commit, so the first sighting
+    // is the leader's and its term is the committing term.
+    let mut committed: BTreeMap<u64, (Entry, u64)> = BTreeMap::new();
     let mut proposed: u64 = 0;
     let mut now = 0;
     while now < RUN {
@@ -170,14 +173,18 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
                 btree_map::Entry::Occupied(_) => {}
                 btree_map::Entry::Vacant(v) => {
                     v.insert(id);
+                    // Only terms before this one count (Figure 3). A vote
+                    // delayed in the network can still elect a leader of an
+                    // older term after a newer term has committed entries.
                     let log = node.log();
-                    if let Some((&i, _)) = committed
-                        .iter()
-                        .find(|&(&i, e)| log.entries_from(i, 1).first() != Some(e))
-                    {
+                    if let Some((&i, (_, t))) = committed.iter().find(|&(&i, (e, t))| {
+                        *t < term && log.entries_from(i, 1).first() != Some(e)
+                    }) {
                         return Err(fail(
                             now,
-                            format!("node {id} leads term {term} without committed entry {i}"),
+                            format!(
+                                "node {id} leads term {term} without entry {i}, committed in term {t}"
+                            ),
                         ));
                     }
                 }
@@ -209,7 +216,9 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
         if let Some(node) = &slot.node {
             for i in slot.checked + 1..=node.commit_index() {
                 let e = &node.log().entries_from(i, 1)[0];
-                let first = committed.entry(i).or_insert_with(|| e.clone());
+                let (first, _) = committed
+                    .entry(i)
+                    .or_insert_with(|| (e.clone(), node.term()));
                 if first != e {
                     return Err(fail(
                         now,

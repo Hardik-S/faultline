@@ -28,7 +28,7 @@ fn lying_fsync_breaks_safety() {
         .filter_map(|seed| run_raft(seed, 3, true).err())
         .collect();
     assert!(errs.iter().any(|e| e.contains("both led term")));
-    assert!(errs.iter().any(|e| e.contains("without committed entry")));
+    assert!(errs.iter().any(|e| e.contains("committed in term")));
 }
 
 #[test]
