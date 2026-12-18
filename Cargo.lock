@@ -50,6 +50,7 @@ dependencies = [
 name = "fl-sim"
 version = "0.1.0"
 dependencies = [
+ "fl-check",
  "fl-env",
  "fl-kv",
  "fl-raft",

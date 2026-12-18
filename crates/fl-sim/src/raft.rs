@@ -6,10 +6,16 @@
 //! - leader completeness: a new leader holds every entry committed so far;
 //!
 //! and for progress: someone is elected and something commits.
+//!
+//! The values proposed are KV commands from simulated clients, applied by a
+//! `fl_kv::Replica` on every node. At the end, what the clients saw is
+//! checked for linearizability with `fl_check` (D8).
 
 use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
+use fl_check::Event;
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
+use fl_kv::{Command, Op, Replica};
 use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
@@ -20,6 +26,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 const MS: Nanos = 1_000_000;
 /// Simulated time per run.
 const RUN: Nanos = 20_000 * MS;
+const CLIENTS: u64 = 3;
+const KEYS: [&str; 3] = ["a", "b", "c"];
+/// How long a client waits for an answer before retrying on another node.
+const CLIENT_TIMEOUT: Nanos = 300 * MS;
 
 /// One node's view of the world during one call: shared clock and rng, its own
 /// disk, and an outbox the driver moves onto the network afterwards.
@@ -53,6 +63,23 @@ struct Slot {
     restart_at: Nanos,
     /// Committed entries of this node already compared with `committed`.
     checked: u64,
+    replica: Replica,
+}
+
+/// A simulated client: one request at a time, retried with the same `seq`
+/// until some node answers it.
+// ponytail: requests and replies go straight between client and node, with
+// no network faults. Only the cluster's own messages cross the lossy
+// network. A lost reply looks the same as a slow one (the client times out
+// and retries), so this hides less than it seems.
+struct Client {
+    id: u64,
+    seq: u64,
+    /// When the client next acts: sends a new request, or retries.
+    at: Nanos,
+    /// The request in flight: its index in the history, and the node it was
+    /// last sent to, the only node whose answer the client will take.
+    waiting: Option<(usize, NodeId)>,
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -69,8 +96,8 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second. Each seed draws an
 /// AppendEntries batch size from 1 to 64. With `lying_fsync`, a crash
-/// can roll back a node's term, vote and log. A leader proposes a fresh value
-/// on 20% of the events it handles. On 0.5% of events the partition changes:
+/// can roll back a node's term, vote and log. Three clients run gets, puts,
+/// deletes and cas on three keys. On 0.5% of events the partition changes:
 /// it heals, or one link is cut one way, or one node is cut off both ways,
 /// or the cluster splits in two.
 ///
@@ -97,8 +124,21 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
             node: None,
             restart_at: 0,
             checked: 0,
+            replica: Replica::default(),
         })
         .collect();
+    let mut clients: Vec<Client> = (0..CLIENTS)
+        .map(|id| Client {
+            id,
+            seq: 0,
+            at: 0,
+            waiting: None,
+        })
+        .collect();
+    let mut history: Vec<Event> = Vec::new();
+    // The last value written to each key, so a cas sometimes expects the
+    // right thing. Workload only: nothing checks against it.
+    let mut latest: BTreeMap<&str, Option<Vec<u8>>> = BTreeMap::new();
     // Term -> the node that led it. Election safety: never two in one term.
     let mut leaders: BTreeMap<u64, NodeId> = BTreeMap::new();
     // Index -> the entry committed there and the term it was committed in, as
@@ -106,19 +146,90 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
     // check below runs right after the leader's commit, so the first sighting
     // is the leader's and its term is the committing term.
     let mut committed: BTreeMap<u64, (Entry, u64)> = BTreeMap::new();
-    let mut proposed: u64 = 0;
     let mut now = 0;
     while now < RUN {
-        // Next event: a restart, a message arriving, or a node's deadline.
+        // Next event: a restart, a node's deadline, a client acting, or a
+        // message arriving.
         let (at, due) = slots
             .iter()
             .enumerate()
             .map(|(i, s)| (s.node.as_ref().map_or(s.restart_at, Node::deadline), i))
             .min()
             .expect("cluster is not empty");
+        let (client_at, c) = clients
+            .iter()
+            .enumerate()
+            .map(|(c, cl)| (cl.at, c))
+            .min()
+            .expect("there are clients");
+        let at = at.min(client_at);
         let msg = net.next_at().filter(|&m| m <= at);
         now = msg.unwrap_or(at);
-        let (id, result, outbox) = if msg.is_some() {
+        let (id, result, outbox) = if msg.is_none() && client_at == at {
+            let client = &mut clients[c];
+            let index = match client.waiting {
+                Some((index, _)) => index, // timed out: retry elsewhere
+                None => {
+                    client.seq += 1;
+                    let key = KEYS[rng.random_range(0..KEYS.len())];
+                    let value = format!("{}.{}", client.id, client.seq).into_bytes();
+                    let op = match rng.random_range(0..10) {
+                        0..4 => Op::Get(key.into()),
+                        4..7 => Op::Put(key.into(), value.clone()),
+                        7 => Op::Delete(key.into()),
+                        _ => Op::Cas {
+                            key: key.into(),
+                            expect: if rng.random_bool(0.3) {
+                                None
+                            } else {
+                                latest.get(key).cloned().flatten()
+                            },
+                            new: Some(value.clone()),
+                        },
+                    };
+                    match &op {
+                        Op::Delete(_) => latest.insert(key, None),
+                        Op::Get(_) => None,
+                        _ => latest.insert(key, Some(value)),
+                    };
+                    history.push(Event {
+                        client: client.id,
+                        invoke: now,
+                        complete: None,
+                        op,
+                        result: None,
+                    });
+                    history.len() - 1
+                }
+            };
+            let to = rng.random_range(0..n);
+            client.waiting = Some((index, to));
+            let slot = &mut slots[to as usize];
+            let mut env = NodeEnv {
+                now,
+                rng: &mut rng,
+                disk: &mut slot.disk,
+                outbox: Vec::new(),
+            };
+            let cmd = Command {
+                client: client.id,
+                seq: client.seq,
+                op: history[index].op.clone(),
+            };
+            let r = match slot.node.as_mut() {
+                Some(node) => node.propose(&mut env, cmd.encode()).map(|i| i.is_some()),
+                None => Ok(false),
+            };
+            // Not the leader (or down): the client hears so at once and
+            // tries another node soon; otherwise it waits for the answer.
+            client.at = now
+                + match &r {
+                    Ok(true) => CLIENT_TIMEOUT,
+                    _ => 10 * MS,
+                };
+            ("client", now, client.id, to).hash(&mut trace);
+            (to, r.map(|_| ()), env.outbox)
+        } else if msg.is_some() {
             let (_, m) = net.deliver().expect("next_at said a message is in flight");
             let slot = &mut slots[m.to as usize];
             let Some(node) = slot.node.as_mut() else {
@@ -146,6 +257,7 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
                 None => Node::open(config(due as NodeId, n, max_batch), &mut env).map(|node| {
                     slot.node = Some(node);
                     slot.checked = 0; // the commit index restarts at 0
+                    slot.replica = Replica::default(); // and replays the log
                 }),
             };
             ("tick", now, due).hash(&mut trace);
@@ -196,29 +308,6 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
                     }
                 }
             }
-            if rng.random_bool(0.2) {
-                proposed += 1;
-                let mut env = NodeEnv {
-                    now,
-                    rng: &mut rng,
-                    disk: &mut slot.disk,
-                    outbox: Vec::new(),
-                };
-                node.propose(&mut env, proposed.to_le_bytes().to_vec())
-                    .map_err(|e| fail(now, format!("node {id}: {e}")))?;
-                ("propose", now, id, proposed).hash(&mut trace);
-                for (to, payload) in env.outbox {
-                    net.send(
-                        &mut rng,
-                        now,
-                        Message {
-                            from: id,
-                            to,
-                            payload,
-                        },
-                    );
-                }
-            }
         }
         if let Some(node) = &slot.node {
             for i in slot.checked + 1..=node.commit_index() {
@@ -234,6 +323,24 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
                 }
             }
             slot.checked = slot.checked.max(node.commit_index());
+
+            // Answer clients waiting on this node for what it just applied.
+            let applied = slot
+                .replica
+                .apply(node)
+                .map_err(|e| fail(now, format!("node {id}: {e}")))?;
+            for a in applied {
+                let client = &mut clients[a.cmd.client as usize];
+                if let (Some(reply), Some((index, to))) = (a.reply, client.waiting)
+                    && a.cmd.seq == client.seq
+                    && to == id
+                {
+                    history[index].complete = Some(now);
+                    history[index].result = Some(reply);
+                    client.waiting = None;
+                    client.at = now + rng.random_range(0..50 * MS);
+                }
+            }
         }
 
         // Crash a random node now and then; it restarts from its disk later.
@@ -282,6 +389,7 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
     if committed.is_empty() {
         return Err(fail(now, "nothing was ever committed".into()));
     }
-    (leaders.len(), committed.len()).hash(&mut trace);
+    fl_check::check(&history).map_err(|v| fail(now, v.to_string()))?;
+    (leaders.len(), committed.len(), history.len()).hash(&mut trace);
     Ok(trace.finish())
 }
