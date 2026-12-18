@@ -82,6 +82,19 @@ struct Client {
     waiting: Option<(usize, NodeId)>,
 }
 
+/// Faults beyond the network and crashes every run has. Each one breaks a
+/// guarantee, so with it on, seeds should fail: that is how the checks are
+/// shown to have teeth.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Faults {
+    /// A crash can roll back what a node synced: its term, vote and log.
+    pub lying_fsync: bool,
+    /// A client retries under a new `seq`, so the session table can't tell
+    /// the retry from a new request, and a write that had committed lands
+    /// twice (what D6 prevents).
+    pub retry_with_new_seq: bool,
+}
+
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
     Config {
         id,
@@ -95,14 +108,13 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// Runs an `n`-node cluster for 20 simulated seconds on a lossy network (5%
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second. Each seed draws an
-/// AppendEntries batch size from 1 to 64. With `lying_fsync`, a crash
-/// can roll back a node's term, vote and log. Three clients run gets, puts,
+/// AppendEntries batch size from 1 to 64. Three clients run gets, puts,
 /// deletes and cas on three keys. On 0.5% of events the partition changes:
 /// it heals, or one link is cut one way, or one node is cut off both ways,
 /// or the cluster splits in two.
 ///
 /// Returns a hash of the event trace, or the first violation.
-pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
+pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // Small batches split a new leader's inherited entries from its no-op,
     // the only way an old-term entry gets acked on its own (Figure 8).
@@ -118,7 +130,7 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
     let mut slots: Vec<Slot> = (0..n)
         .map(|_| Slot {
             disk: SimDisk {
-                lying_fsync,
+                lying_fsync: faults.lying_fsync,
                 ..SimDisk::default()
             },
             node: None,
@@ -168,7 +180,13 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
         let (id, result, outbox) = if msg.is_none() && client_at == at {
             let client = &mut clients[c];
             let index = match client.waiting {
-                Some((index, _)) => index, // timed out: retry elsewhere
+                Some((index, _)) => {
+                    // Timed out: retry elsewhere.
+                    if faults.retry_with_new_seq {
+                        client.seq += 1;
+                    }
+                    index
+                }
                 None => {
                     client.seq += 1;
                     let key = KEYS[rng.random_range(0..KEYS.len())];

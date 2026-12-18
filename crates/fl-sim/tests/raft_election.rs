@@ -1,11 +1,17 @@
 use fl_raft::log::Entry;
 use fl_raft::node::Msg;
-use fl_sim::raft::run_raft;
+use fl_sim::raft::{Faults, run_raft};
 
 #[test]
 fn same_seed_same_trace() {
-    assert_eq!(run_raft(7, 3, false), run_raft(7, 3, false));
-    assert_ne!(run_raft(7, 3, false), run_raft(8, 3, false));
+    assert_eq!(
+        run_raft(7, 3, Faults::default()),
+        run_raft(7, 3, Faults::default())
+    );
+    assert_ne!(
+        run_raft(7, 3, Faults::default()),
+        run_raft(8, 3, Faults::default())
+    );
 }
 
 /// Election safety, state machine safety, leader completeness and progress,
@@ -14,8 +20,8 @@ fn same_seed_same_trace() {
 #[test]
 fn raft_safety_holds() {
     for seed in 0..30 {
-        run_raft(seed, 3, false).unwrap();
-        run_raft(seed, 5, false).unwrap();
+        run_raft(seed, 3, Faults::default()).unwrap();
+        run_raft(seed, 5, Faults::default()).unwrap();
     }
 }
 
@@ -25,10 +31,32 @@ fn raft_safety_holds() {
 #[test]
 fn lying_fsync_breaks_safety() {
     let errs: Vec<String> = (0..200)
-        .filter_map(|seed| run_raft(seed, 3, true).err())
+        .filter_map(|seed| {
+            let lying = Faults {
+                lying_fsync: true,
+                ..Faults::default()
+            };
+            run_raft(seed, 3, lying).err()
+        })
         .collect();
     assert!(errs.iter().any(|e| e.contains("both led term")));
     assert!(errs.iter().any(|e| e.contains("committed in term")));
+}
+
+/// The linearizability check has teeth: when retries get a fresh seq, the
+/// session table can't recognise them, a write that already committed is
+/// applied again, and the checker rejects the history.
+#[test]
+fn retries_without_sessions_are_not_linearizable() {
+    let faults = Faults {
+        retry_with_new_seq: true,
+        ..Faults::default()
+    };
+    let failed = (0..50)
+        .filter_map(|seed| run_raft(seed, 3, faults).err())
+        .filter(|e| e.contains("is not linearizable"))
+        .count();
+    assert!(failed > 0);
 }
 
 #[test]
@@ -154,5 +182,5 @@ fn votes_only_for_an_up_to_date_log() {
 /// an older term that lacks them. Raft allows it, so the check must too.
 #[test]
 fn late_vote_for_an_older_term_is_not_a_violation() {
-    run_raft(1887, 3, false).unwrap();
+    run_raft(1887, 3, Faults::default()).unwrap();
 }

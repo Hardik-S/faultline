@@ -1,6 +1,7 @@
-//! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES]`: runs each seed of the
-//! storage crash campaign, or with `--raft` the Raft campaign on a cluster
-//! of that many nodes, prints the failing seeds, and exits 1 if any failed.
+//! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES [--retry-new-seq]]`:
+//! runs each seed of the storage crash campaign, or with `--raft` the Raft
+//! and KV campaign on a cluster of that many nodes, prints the failing
+//! seeds, and exits 1 if any failed.
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,13 +16,18 @@ fn main() {
         a.parse().expect("seed range start"),
         b.parse().expect("seed range end"),
     );
-    let lying = args.iter().any(|a| a == "--lying-fsync");
+    let has = |name: &str| args.iter().any(|a| a == name);
+    let lying = has("--lying-fsync");
+    let faults = fl_sim::raft::Faults {
+        lying_fsync: lying,
+        retry_with_new_seq: has("--retry-new-seq"),
+    };
 
     let raft: Option<u32> = flag("--raft").map(|n| n.parse().expect("--raft takes a node count"));
 
     let failed: Vec<String> = (a..b)
         .filter_map(|s| match raft {
-            Some(n) => fl_sim::raft::run_raft(s, n, lying).err(),
+            Some(n) => fl_sim::raft::run_raft(s, n, faults).err(),
             None => fl_sim::run_storage(s, lying).err(),
         })
         .collect();
