@@ -2,7 +2,11 @@
 
 mod common;
 
-use common::Cluster;
+use common::{Cluster, MS};
+use fl_raft::log::{Entry, Log};
+use fl_raft::node::{Config, Msg, Node, Role};
+use fl_raft::stable::{HardState, Stable};
+use fl_sim::SimEnv;
 
 /// A leader's proposals reach every log and every node's commit index.
 #[test]
@@ -52,4 +56,66 @@ fn inherited_entries_commit_through_the_noop() {
     let log = c.nodes[l].log();
     assert_eq!(log.term_at(3), Some(c.nodes[l].term()), "no-op at 3");
     assert_eq!(c.nodes[l].commit_index(), 3);
+}
+
+/// Figure 8, step (c), on one node driven by hand. Node 0 holds entry 2 from
+/// term 2 and wins term 4 with votes from nodes 2 and 3, which lack it. With
+/// one entry per AppendEntries, both ack entry 2 before they see the no-op:
+/// entry 2 is now on 3 of 5 nodes. It still must not commit, because node 4
+/// may hold a term-3 entry at index 2 and win with votes from 1, 2 and 3,
+/// whose last term is 2. Only once the no-op (term 4) is on a majority does
+/// everything up to it commit.
+#[test]
+fn old_term_entry_on_a_majority_waits_for_the_noop() {
+    let mut env = SimEnv::new(0);
+    let entry = |term| Entry { term, data: vec![] };
+    let mut log = Log::open(&mut env.disk).unwrap();
+    log.append(&mut env.disk, 0, &[entry(1), entry(2)]).unwrap();
+    let mut stable = Stable::open(&mut env.disk).unwrap();
+    let hard = HardState {
+        term: 3,
+        voted_for: None,
+    };
+    stable.set(&mut env.disk, hard).unwrap();
+    let cfg = Config {
+        id: 0,
+        peers: vec![1, 2, 3, 4],
+        election_timeout: 150 * MS,
+        heartbeat: 30 * MS,
+        max_batch: 1,
+    };
+    let mut node = Node::open(cfg, &mut env).unwrap();
+    env.now = node.deadline();
+    node.tick(&mut env).unwrap();
+    let mut step = |node: &mut Node, from: u32, m: Msg| node.step(&mut env, from, &m.encode());
+    for from in [2, 3] {
+        let ack = Msg::PreVoteAck {
+            term: 4,
+            granted: true,
+        };
+        step(&mut node, from, ack).unwrap();
+    }
+    for from in [2, 3] {
+        let vote = Msg::Vote {
+            term: 4,
+            granted: true,
+        };
+        step(&mut node, from, vote).unwrap();
+    }
+    assert_eq!((node.role(), node.term()), (Role::Leader, 4));
+    assert_eq!(node.log().term_at(3), Some(4), "the no-op");
+
+    let acked = |index| Msg::AppendAck {
+        term: 4,
+        success: true,
+        index,
+    };
+    for from in [2, 3] {
+        step(&mut node, from, acked(2)).unwrap();
+    }
+    assert_eq!(node.commit_index(), 0, "entry 2 is from term 2");
+    for from in [2, 3] {
+        step(&mut node, from, acked(3)).unwrap();
+    }
+    assert_eq!(node.commit_index(), 3);
 }
