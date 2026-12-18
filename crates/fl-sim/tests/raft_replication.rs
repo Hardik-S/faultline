@@ -1,79 +1,8 @@
-//! Replication on a perfect network, driven by hand: every message arrives
-//! 1 ms after it is sent, in order. The campaign in `fl_sim::raft` covers the
-//! lossy network; these pin down the mechanics.
+//! Replication on a perfect network, driven by hand (see `common`).
 
-use fl_raft::log::{Entry, Log};
-use fl_raft::node::{Config, Node, Role};
-use fl_sim::SimEnv;
+mod common;
 
-const MS: u64 = 1_000_000;
-
-struct Cluster {
-    envs: Vec<SimEnv>,
-    nodes: Vec<Node>,
-}
-
-impl Cluster {
-    /// `logs[i]` is written to node `i`'s disk before it starts.
-    fn new(logs: &[&[u64]]) -> Cluster {
-        let n = logs.len() as u32;
-        let mut envs: Vec<SimEnv> = (0..n).map(|i| SimEnv::new(u64::from(i))).collect();
-        let nodes = envs
-            .iter_mut()
-            .enumerate()
-            .map(|(i, env)| {
-                let entries: Vec<Entry> = logs[i]
-                    .iter()
-                    .map(|&term| Entry { term, data: vec![] })
-                    .collect();
-                let mut log = Log::open(&mut env.disk).unwrap();
-                log.append(&mut env.disk, 0, &entries).unwrap();
-                let cfg = Config {
-                    id: i as u32,
-                    peers: (0..n).filter(|&p| p != i as u32).collect(),
-                    election_timeout: 150 * MS,
-                    heartbeat: 30 * MS,
-                };
-                Node::open(cfg, env).unwrap()
-            })
-            .collect();
-        Cluster { envs, nodes }
-    }
-
-    /// Runs for `ms` simulated milliseconds, a millisecond at a time.
-    fn run(&mut self, ms: u64) {
-        for _ in 0..ms {
-            let mut mail = Vec::new();
-            for (i, (env, node)) in self.envs.iter_mut().zip(&mut self.nodes).enumerate() {
-                env.now += MS;
-                node.tick(env).unwrap();
-                mail.extend(env.outbox.drain(..).map(|(to, m)| (i as u32, to, m)));
-            }
-            while !mail.is_empty() {
-                for (from, to, m) in std::mem::take(&mut mail) {
-                    let env = &mut self.envs[to as usize];
-                    self.nodes[to as usize].step(env, from, &m).unwrap();
-                    mail.extend(env.outbox.drain(..).map(|(t, m)| (to, t, m)));
-                }
-            }
-        }
-    }
-
-    fn leader(&self) -> usize {
-        let leaders: Vec<usize> = (0..self.nodes.len())
-            .filter(|&i| self.nodes[i].role() == Role::Leader)
-            .collect();
-        assert_eq!(leaders.len(), 1, "one leader on a perfect network");
-        leaders[0]
-    }
-
-    fn terms(&self, i: usize) -> Vec<u64> {
-        let log = self.nodes[i].log();
-        (1..=log.last_index())
-            .map(|j| log.term_at(j).unwrap())
-            .collect()
-    }
-}
+use common::Cluster;
 
 /// A leader's proposals reach every log and every node's commit index.
 #[test]

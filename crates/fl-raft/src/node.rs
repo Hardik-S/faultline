@@ -1,4 +1,5 @@
-//! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4).
+//! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4),
+//! with CheckQuorum and the leader lease on votes (Ongaro's thesis §6.2, §9.6).
 //!
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
@@ -84,6 +85,12 @@ pub struct Node {
     progress: BTreeMap<NodeId, Progress>,
     /// When to start an election, or for a leader, to send the next heartbeat.
     deadline: Nanos,
+    /// Peers that acked us since the last quorum check, while leader.
+    heard: BTreeSet<NodeId>,
+    /// When a leader next checks that it heard from a majority.
+    quorum_check_at: Nanos,
+    /// When we last heard from a leader of our term (or were one).
+    leader_seen_at: Option<Nanos>,
 }
 
 impl Node {
@@ -101,6 +108,9 @@ impl Node {
             votes: BTreeSet::new(),
             progress: BTreeMap::new(),
             deadline: 0,
+            heard: BTreeSet::new(),
+            quorum_check_at: 0,
+            leader_seen_at: None,
         };
         node.reset_election_timer(env);
         Ok(node)
@@ -153,6 +163,21 @@ impl Node {
             return Ok(());
         }
         if self.role == Role::Leader {
+            if env.now() >= self.quorum_check_at {
+                // CheckQuorum: a leader cut off from a majority can't commit,
+                // and a newer leader may already exist on the other side.
+                // Stepping down stops it from serving anything as leader.
+                // We count ourselves, so `heard` needs half the cluster.
+                let cluster = self.cfg.peers.len() + 1;
+                if self.heard.len() < cluster / 2 {
+                    self.role = Role::Follower;
+                    self.reset_election_timer(env);
+                    return Ok(());
+                }
+                self.heard.clear();
+                self.quorum_check_at = env.now() + self.cfg.election_timeout;
+            }
+            self.leader_seen_at = Some(env.now());
             for p in self.cfg.peers.clone() {
                 self.send_append(env, p);
             }
@@ -185,6 +210,18 @@ impl Node {
     pub fn step(&mut self, env: &mut dyn Env, from: NodeId, msg: &[u8]) -> io::Result<()> {
         let msg = Msg::decode(msg)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed raft message"))?;
+        // Leader lease (thesis §6.2): while we hear from a live leader, a vote
+        // request is from a node that can't hear it, and it must not take our
+        // term (that would depose the leader). With CheckQuorum, a leader
+        // that lost its majority steps down within the same timeout, so the
+        // lease never outlives a leader that really is gone.
+        if matches!(msg, Msg::RequestVote { .. })
+            && self
+                .leader_seen_at
+                .is_some_and(|t| env.now() < t + self.cfg.election_timeout)
+        {
+            return Ok(());
+        }
         // Any message from a newer term: that term is now ours, with no vote
         // cast in it yet, and whatever we were, we are a follower in it.
         if msg.term() > self.term() {
@@ -251,6 +288,7 @@ impl Node {
                 // A leader exists for our term, so it isn't us (the simulator
                 // checks that, so no assert here hides it).
                 self.role = Role::Follower;
+                self.leader_seen_at = Some(env.now());
                 self.reset_election_timer(env);
                 // Consistency check: we must hold the leader's entry at `prev`.
                 let ack = if self.log.term_at(prev_index) == Some(prev_term) {
@@ -283,6 +321,7 @@ impl Node {
                 if self.role != Role::Leader || t != term {
                     return Ok(());
                 }
+                self.heard.insert(from);
                 let Some(p) = self.progress.get_mut(&from) else {
                     return Ok(());
                 };
@@ -310,6 +349,8 @@ impl Node {
             return Ok(());
         }
         self.role = Role::Leader;
+        self.heard.clear();
+        self.quorum_check_at = env.now() + self.cfg.election_timeout;
         let next = self.log.last_index() + 1;
         self.progress = self
             .cfg
