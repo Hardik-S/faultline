@@ -6,6 +6,7 @@
 
 use fl_raft::log::{Entry, Log};
 use fl_raft::node::{Config, Node, Role};
+use fl_raft::stable::{HardState, Stable};
 use fl_sim::SimEnv;
 use std::collections::BTreeSet;
 
@@ -21,6 +22,11 @@ pub struct Cluster {
 impl Cluster {
     /// `logs[i]` is written to node `i`'s disk before it starts.
     pub fn new(logs: &[&[u64]]) -> Cluster {
+        Cluster::with_terms(&vec![0; logs.len()], logs)
+    }
+
+    /// As `new`, and node `i` also starts in term `terms[i]`.
+    pub fn with_terms(terms: &[u64], logs: &[&[u64]]) -> Cluster {
         let n = logs.len() as u32;
         let mut envs: Vec<SimEnv> = (0..n).map(|i| SimEnv::new(u64::from(i))).collect();
         let nodes = envs
@@ -33,6 +39,12 @@ impl Cluster {
                     .collect();
                 let mut log = Log::open(&mut env.disk).unwrap();
                 log.append(&mut env.disk, 0, &entries).unwrap();
+                let mut stable = Stable::open(&mut env.disk).unwrap();
+                let hard = HardState {
+                    term: terms[i],
+                    voted_for: None,
+                };
+                stable.set(&mut env.disk, hard).unwrap();
                 let cfg = Config {
                     id: i as u32,
                     peers: (0..n).filter(|&p| p != i as u32).collect(),

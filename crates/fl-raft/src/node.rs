@@ -1,5 +1,6 @@
 //! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4),
-//! with CheckQuorum and the leader lease on votes (Ongaro's thesis §6.2, §9.6).
+//! with PreVote, CheckQuorum and the leader lease on votes (Ongaro's thesis
+//! §6.2, §9.6).
 //!
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
@@ -30,12 +31,25 @@ pub struct Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Follower,
+    /// Asking whether it could win an election, before bumping its term.
+    PreCandidate,
     Candidate,
     Leader,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Msg {
+    /// "Would you vote for me in `term`?" Changes nobody's term or vote.
+    PreVote {
+        term: u64,
+        last_log_index: u64,
+        last_log_term: u64,
+    },
+    /// Granted: `term` is the term asked about. Refused: the sender's term.
+    PreVoteAck {
+        term: u64,
+        granted: bool,
+    },
     RequestVote {
         term: u64,
         last_log_index: u64,
@@ -79,7 +93,7 @@ pub struct Node {
     /// Highest index known committed. Volatile: a restarted node relearns it
     /// from the leader.
     commit: u64,
-    /// Votes received in the current term, while a candidate.
+    /// Votes (or pre-votes) received, while a (pre-)candidate.
     votes: BTreeSet<NodeId>,
     /// Per follower, while leader.
     progress: BTreeMap<NodeId, Progress>,
@@ -184,7 +198,29 @@ impl Node {
             self.deadline = env.now() + self.cfg.heartbeat;
             return Ok(());
         }
-        // Start an election: new term, vote for ourselves, durably, then ask.
+        // PreVote: ask first whether we could win the next term. A node cut
+        // off from the cluster never gets a majority, so it never bumps its
+        // term, and when it comes back it can't force a needless election.
+        self.role = Role::PreCandidate;
+        self.votes = BTreeSet::from([self.cfg.id]);
+        self.reset_election_timer(env);
+        self.broadcast(
+            env,
+            &Msg::PreVote {
+                term: self.term() + 1,
+                last_log_index: self.log.last_index(),
+                last_log_term: self.log.last_term(),
+            },
+        );
+        self.campaign_if_prevoted(env)
+    }
+
+    /// With pre-votes from a majority: start a real election in a new term,
+    /// voting for ourselves durably before asking.
+    fn campaign_if_prevoted(&mut self, env: &mut dyn Env) -> io::Result<()> {
+        if self.role != Role::PreCandidate || !self.has_majority() {
+            return Ok(());
+        }
         let term = self.term() + 1;
         self.stable.set(
             env.disk(),
@@ -215,7 +251,7 @@ impl Node {
         // term (that would depose the leader). With CheckQuorum, a leader
         // that lost its majority steps down within the same timeout, so the
         // lease never outlives a leader that really is gone.
-        if matches!(msg, Msg::RequestVote { .. })
+        if matches!(msg, Msg::RequestVote { .. } | Msg::PreVote { .. })
             && self
                 .leader_seen_at
                 .is_some_and(|t| env.now() < t + self.cfg.election_timeout)
@@ -224,7 +260,15 @@ impl Node {
         }
         // Any message from a newer term: that term is now ours, with no vote
         // cast in it yet, and whatever we were, we are a follower in it.
-        if msg.term() > self.term() {
+        // Except pre-votes: a PreVote, or a granted PreVoteAck, names a term
+        // that nobody has entered yet. A refused PreVoteAck carries the
+        // refuser's real term, and taking it is how a node that fell behind
+        // catches up instead of pre-voting for a term that is already over.
+        let hypothetical = matches!(
+            msg,
+            Msg::PreVote { .. } | Msg::PreVoteAck { granted: true, .. }
+        );
+        if !hypothetical && msg.term() > self.term() {
             self.stable.set(
                 env.disk(),
                 HardState {
@@ -236,6 +280,28 @@ impl Node {
         }
         let term = self.term();
         match msg {
+            Msg::PreVote {
+                term: t,
+                last_log_index,
+                last_log_term,
+            } => {
+                // As for a real vote, but nothing is recorded: we may grant
+                // several pre-votes, and a real vote later.
+                let up_to_date = (last_log_term, last_log_index)
+                    >= (self.log.last_term(), self.log.last_index());
+                let granted = t > term && up_to_date;
+                let reply = Msg::PreVoteAck {
+                    term: if granted { t } else { term },
+                    granted,
+                };
+                send(env, from, &reply);
+            }
+            Msg::PreVoteAck { term: t, granted } => {
+                if self.role == Role::PreCandidate && granted && t == term + 1 {
+                    self.votes.insert(from);
+                    self.campaign_if_prevoted(env)?;
+                }
+            }
             Msg::RequestVote {
                 term: t,
                 last_log_index,
@@ -343,9 +409,13 @@ impl Node {
         Ok(())
     }
 
-    fn become_leader_if_won(&mut self, env: &mut dyn Env) -> io::Result<()> {
+    fn has_majority(&self) -> bool {
         let cluster = self.cfg.peers.len() + 1;
-        if self.role != Role::Candidate || self.votes.len() <= cluster / 2 {
+        self.votes.len() > cluster / 2
+    }
+
+    fn become_leader_if_won(&mut self, env: &mut dyn Env) -> io::Result<()> {
+        if self.role != Role::Candidate || !self.has_majority() {
             return Ok(());
         }
         self.role = Role::Leader;
@@ -425,7 +495,9 @@ fn send(env: &mut dyn Env, to: NodeId, msg: &Msg) {
 impl Msg {
     fn term(&self) -> u64 {
         match *self {
-            Msg::RequestVote { term, .. }
+            Msg::PreVote { term, .. }
+            | Msg::PreVoteAck { term, .. }
+            | Msg::RequestVote { term, .. }
             | Msg::Vote { term, .. }
             | Msg::Append { term, .. }
             | Msg::AppendAck { term, .. } => term,
@@ -455,6 +527,12 @@ impl Msg {
                 success,
                 index,
             } => (3, vec![*term, u64::from(*success), *index], &[]),
+            Msg::PreVote {
+                term,
+                last_log_index,
+                last_log_term,
+            } => (4, vec![*term, *last_log_index, *last_log_term], &[]),
+            Msg::PreVoteAck { term, granted } => (5, vec![*term, u64::from(*granted)], &[]),
         };
         let mut out = vec![tag];
         for f in fields {
@@ -505,6 +583,15 @@ impl Msg {
                 term: r.word()?,
                 success: r.bool()?,
                 index: r.word()?,
+            },
+            4 => Msg::PreVote {
+                term: r.word()?,
+                last_log_index: r.word()?,
+                last_log_term: r.word()?,
+            },
+            5 => Msg::PreVoteAck {
+                term: r.word()?,
+                granted: r.bool()?,
             },
             _ => return None,
         };

@@ -45,3 +45,36 @@ fn follower_in_lease_ignores_vote_requests() {
     c.run(400);
     assert_eq!(c.leader(), l);
 }
+
+/// PreVote: a follower cut off for two seconds keeps timing out, but never
+/// wins a pre-vote, so its term stays put. When it comes back the leader and
+/// the term are unchanged. Without PreVote it would come back many terms
+/// ahead, and its first reply would depose the leader.
+#[test]
+fn healed_node_does_not_disrupt_the_leader() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let term = c.nodes[l].term();
+    let f = (l + 1) % 3;
+    c.isolate(f as u32);
+    c.run(2_000);
+    assert_eq!(c.nodes[f].term(), term, "isolated node kept its term");
+    c.cut.clear();
+    c.run(400);
+    assert_eq!(c.leader(), l);
+    assert_eq!(c.nodes[l].term(), term);
+}
+
+/// PreVote must not cost liveness: a node whose log is ahead but whose term
+/// is behind learns the newer term from a refused pre-vote and can then win.
+#[test]
+fn refused_prevote_teaches_the_newer_term() {
+    // Two nodes, so a leader needs both votes. Node 0 has the longer log
+    // but is still in term 1; node 1 reached term 9 without ever leading,
+    // and can't win because node 0's log is ahead of its own.
+    let mut c = Cluster::with_terms(&[1, 9], &[&[1, 1, 1], &[1]]);
+    c.run(1_000);
+    assert_eq!(c.leader(), 0);
+    assert!(c.nodes[0].term() > 9);
+}

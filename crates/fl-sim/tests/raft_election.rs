@@ -34,6 +34,15 @@ fn lying_fsync_breaks_safety() {
 #[test]
 fn messages_round_trip_and_reject_garbage() {
     for m in [
+        Msg::PreVote {
+            term: 10,
+            last_log_index: 4,
+            last_log_term: 2,
+        },
+        Msg::PreVoteAck {
+            term: 10,
+            granted: false,
+        },
         Msg::RequestVote {
             term: 9,
             last_log_index: 4,
