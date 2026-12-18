@@ -7,9 +7,15 @@
 //! when run against a single copy of the data. A pending operation (no answer
 //! ever came back) may have taken effect at any point after its invocation,
 //! or not at all.
+//!
+//! Keys are independent objects, and a history is linearizable if and only
+//! if each object's sub-history is (Herlihy & Wing's locality, the
+//! P-compositionality Porcupine relies on). So `check` splits by key, and the
+//! search space is the product of small per-key ones, not one huge one.
 
 use fl_kv::{Op, Reply};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
 /// One client operation as the client saw it. Times are simulated
 /// nanoseconds; `complete` and `result` are `None` for a pending operation.
@@ -20,6 +26,50 @@ pub struct Event {
     pub complete: Option<u64>,
     pub op: Op,
     pub result: Option<Reply>,
+}
+
+/// A key whose operations no order can explain.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub key: Vec<u8>,
+    /// That key's operations, in invocation order.
+    pub events: Vec<Event>,
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = String::from_utf8_lossy(&self.key);
+        writeln!(f, "key {key:?} is not linearizable:")?;
+        for e in &self.events {
+            let done = e.complete.map_or("pending".into(), |t| format!("{t}"));
+            let (invoke, op, result) = (e.invoke, &e.op, &e.result);
+            writeln!(
+                f,
+                "  client {} [{invoke}, {done}] {op:?} -> {result:?}",
+                e.client
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks a whole KV history, one key at a time. Returns the first key
+/// (in key order) that fails.
+pub fn check(history: &[Event]) -> Result<(), Violation> {
+    let mut by_key: BTreeMap<&[u8], Vec<Event>> = BTreeMap::new();
+    for e in history {
+        by_key.entry(e.op.key()).or_default().push(e.clone());
+    }
+    for (key, mut events) in by_key {
+        if !check_key(&events) {
+            events.sort_by_key(|e| e.invoke);
+            return Err(Violation {
+                key: key.to_vec(),
+                events,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The model for one key: a register that may be absent. Returns the new
@@ -237,6 +287,43 @@ mod tests {
             ev(6, 7, get(), val("a")),
         ];
         assert!(!check_key(&h));
+    }
+
+    fn on(key: &str, mut e: Event) -> Event {
+        e.op = match e.op {
+            Op::Put(_, v) => Op::Put(key.into(), v),
+            Op::Get(_) => Op::Get(key.into()),
+            other => other,
+        };
+        e
+    }
+
+    /// Two keys, interleaved in time. Key "a" is fine; key "b" has a stale
+    /// read, and only its operations are reported.
+    #[test]
+    fn check_splits_by_key_and_names_the_bad_one() {
+        let h = [
+            on("a", ev(0, 1, put("1"), Reply::Done)),
+            on("b", ev(0, 1, put("1"), Reply::Done)),
+            on("b", ev(2, 3, put("2"), Reply::Done)),
+            on("a", ev(4, 5, get(), val("1"))),
+            on("b", ev(4, 5, get(), val("1"))),
+        ];
+        let v = check(&h).unwrap_err();
+        assert_eq!(v.key, b"b");
+        assert_eq!(v.events, [h[1].clone(), h[2].clone(), h[4].clone()]);
+        assert!(v.to_string().contains("key \"b\""));
+        assert_eq!(check(&h[..4]), Ok(()));
+    }
+
+    /// Reads on one key never see writes to another.
+    #[test]
+    fn keys_do_not_leak_into_each_other() {
+        let h = [
+            on("a", ev(0, 1, put("1"), Reply::Done)),
+            on("b", ev(2, 3, get(), val("1"))),
+        ];
+        assert_eq!(check(&h).unwrap_err().key, b"b");
     }
 
     /// 14 concurrent writers, then two reads that no order can explain.
