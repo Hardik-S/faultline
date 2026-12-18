@@ -50,6 +50,7 @@ impl Cluster {
                     peers: (0..n).filter(|&p| p != i as u32).collect(),
                     election_timeout: 150 * MS,
                     heartbeat: 30 * MS,
+                    max_batch: 64,
                 };
                 Node::open(cfg, env).unwrap()
             })

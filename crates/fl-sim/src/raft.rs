@@ -55,18 +55,20 @@ struct Slot {
     checked: u64,
 }
 
-fn config(id: NodeId, n: u32) -> Config {
+fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
     Config {
         id,
         peers: (0..n).filter(|&p| p != id).collect(),
         election_timeout: 150 * MS,
         heartbeat: 30 * MS,
+        max_batch,
     }
 }
 
 /// Runs an `n`-node cluster for 20 simulated seconds on a lossy network (5%
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
-/// random node on 1% of events for up to a second. With `lying_fsync`, a crash
+/// random node on 1% of events for up to a second. Each seed draws an
+/// AppendEntries batch size from 1 to 64. With `lying_fsync`, a crash
 /// can roll back a node's term, vote and log. A leader proposes a fresh value
 /// on 20% of the events it handles. On 0.5% of events the partition changes:
 /// it heals, or one link is cut one way, or one node is cut off both ways,
@@ -75,6 +77,9 @@ fn config(id: NodeId, n: u32) -> Config {
 /// Returns a hash of the event trace, or the first violation.
 pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    // Small batches split a new leader's inherited entries from its no-op,
+    // the only way an old-term entry gets acked on its own (Figure 8).
+    let max_batch = rng.random_range(1..=64);
     let mut net = Net::new(NetFaults {
         drop: 0.05,
         duplicate: 0.05,
@@ -138,7 +143,7 @@ pub fn run_raft(seed: u64, n: u32, lying_fsync: bool) -> Result<u64, String> {
             };
             let r = match slot.node.as_mut() {
                 Some(node) => node.tick(&mut env),
-                None => Node::open(config(due as NodeId, n), &mut env).map(|node| {
+                None => Node::open(config(due as NodeId, n, max_batch), &mut env).map(|node| {
                     slot.node = Some(node);
                     slot.checked = 0; // the commit index restarts at 0
                 }),

@@ -132,6 +132,7 @@ fn votes_only_for_an_up_to_date_log() {
             peers: vec![1, 2],
             election_timeout: 150_000_000,
             heartbeat: 30_000_000,
+            max_batch: 64,
         };
         let mut node = Node::open(cfg, &mut env).unwrap();
         let ask = Msg::RequestVote {

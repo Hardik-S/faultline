@@ -13,10 +13,6 @@ use fl_env::{Env, Nanos, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-/// Most entries one AppendEntries carries. A follower far behind catches up
-/// over several round trips instead of in one huge message.
-const MAX_BATCH: usize = 64;
-
 pub struct Config {
     pub id: NodeId,
     /// Every other node in the cluster.
@@ -26,6 +22,9 @@ pub struct Config {
     pub election_timeout: Nanos,
     /// How often a leader sends heartbeats. Must be well under `election_timeout`.
     pub heartbeat: Nanos,
+    /// Most entries one AppendEntries carries. A follower far behind catches
+    /// up over several round trips instead of in one huge message.
+    pub max_batch: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,7 +467,7 @@ impl Node {
             prev_index,
             prev_term: self.log.term_at(prev_index).expect("next <= last + 1"),
             commit: self.commit,
-            entries: self.log.entries_from(p.next, MAX_BATCH).to_vec(),
+            entries: self.log.entries_from(p.next, self.cfg.max_batch).to_vec(),
         };
         send(env, to, &msg);
     }
