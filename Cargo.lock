@@ -18,6 +18,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl-check"
+version = "0.1.0"
+dependencies = [
+ "fl-kv",
+]
+
+[[package]]
 name = "fl-env"
 version = "0.1.0"
 dependencies = [

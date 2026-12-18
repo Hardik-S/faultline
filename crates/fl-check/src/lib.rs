@@ -1,0 +1,256 @@
+//! Linearizability checking (D8), with Wing & Gong's search and Lowe's
+//! memoisation, the algorithm Porcupine implements.
+//!
+//! A history is linearizable if its operations can be put in one order that
+//! (a) keeps every operation that completed before another started ahead of
+//! it, and (b) gives every completed operation the result it actually got
+//! when run against a single copy of the data. A pending operation (no answer
+//! ever came back) may have taken effect at any point after its invocation,
+//! or not at all.
+
+use fl_kv::{Op, Reply};
+use std::collections::HashSet;
+
+/// One client operation as the client saw it. Times are simulated
+/// nanoseconds; `complete` and `result` are `None` for a pending operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub client: u64,
+    pub invoke: u64,
+    pub complete: Option<u64>,
+    pub op: Op,
+    pub result: Option<Reply>,
+}
+
+/// The model for one key: a register that may be absent. Returns the new
+/// value and the reply the operation should have seen.
+fn step(value: &Option<Vec<u8>>, op: &Op) -> (Option<Vec<u8>>, Reply) {
+    match op {
+        Op::Get(_) => (value.clone(), Reply::Value(value.clone())),
+        Op::Put(_, v) => (Some(v.clone()), Reply::Done),
+        Op::Delete(_) => (None, Reply::Done),
+        Op::Cas { expect, new, .. } => {
+            if value == expect {
+                (new.clone(), Reply::Cas(true))
+            } else {
+                (value.clone(), Reply::Cas(false))
+            }
+        }
+    }
+}
+
+/// Whether the operations on one key, all starting from an absent value,
+/// are linearizable.
+pub fn check_key(events: &[Event]) -> bool {
+    let mut search = Search {
+        events,
+        done: vec![0; events.len().div_ceil(64)],
+        seen: HashSet::new(),
+    };
+    search.from(&None)
+}
+
+struct Search<'a> {
+    events: &'a [Event],
+    /// Bit `i` set: event `i` is already in the order.
+    done: Vec<u64>,
+    /// (done, value) pairs already explored and found to lead nowhere.
+    /// Two paths that linearized the same set and reached the same value
+    /// have the same future, so each is searched once (Lowe's addition).
+    seen: HashSet<(Vec<u64>, Option<Vec<u8>>)>,
+}
+
+impl Search<'_> {
+    fn is_done(&self, i: usize) -> bool {
+        self.done[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    /// Events not yet in the order.
+    fn open(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.events.len()).filter(|&i| !self.is_done(i))
+    }
+
+    fn flip(&mut self, i: usize) {
+        self.done[i / 64] ^= 1 << (i % 64);
+    }
+
+    // ponytail: recursion depth is the number of events on one key. Fine
+    // for the campaign's few hundred per key; make it a loop with an explicit
+    // stack if histories grow into the tens of thousands.
+    fn from(&mut self, value: &Option<Vec<u8>>) -> bool {
+        // Every completed event is placed: the rest are pending, and may
+        // never have happened.
+        if self.open().all(|i| self.events[i].complete.is_none()) {
+            return true;
+        }
+        if !self.seen.insert((self.done.clone(), value.clone())) {
+            return false;
+        }
+        // An event can go next only if nothing still open completed before
+        // it was invoked.
+        let first_complete = self
+            .open()
+            .filter_map(|i| self.events[i].complete)
+            .min()
+            .expect("some open event completed");
+        let candidates: Vec<usize> = self
+            .open()
+            .filter(|&i| self.events[i].invoke <= first_complete)
+            .collect();
+        for i in candidates {
+            let e = &self.events[i];
+            let (next, reply) = step(value, &e.op);
+            if e.result.as_ref().is_some_and(|r| *r != reply) {
+                continue;
+            }
+            self.flip(i);
+            let ok = self.from(&next);
+            self.flip(i);
+            if ok {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(invoke: u64, complete: u64, op: Op, result: Reply) -> Event {
+        Event {
+            client: invoke,
+            invoke,
+            complete: Some(complete),
+            op,
+            result: Some(result),
+        }
+    }
+
+    fn pending(invoke: u64, op: Op) -> Event {
+        Event {
+            client: invoke,
+            invoke,
+            complete: None,
+            op,
+            result: None,
+        }
+    }
+
+    fn put(v: &str) -> Op {
+        Op::Put("k".into(), v.into())
+    }
+
+    fn get() -> Op {
+        Op::Get("k".into())
+    }
+
+    fn val(v: &str) -> Reply {
+        Reply::Value(Some(v.into()))
+    }
+
+    #[test]
+    fn sequential_history_is_linearizable() {
+        let h = [
+            ev(0, 1, put("a"), Reply::Done),
+            ev(2, 3, get(), val("a")),
+            ev(4, 5, Op::Delete("k".into()), Reply::Done),
+            ev(6, 7, get(), Reply::Value(None)),
+        ];
+        assert!(check_key(&h));
+    }
+
+    /// The put of "b" finished before the read started, so reading "a" is
+    /// stale.
+    #[test]
+    fn stale_read_is_rejected() {
+        let h = [
+            ev(0, 1, put("a"), Reply::Done),
+            ev(2, 3, put("b"), Reply::Done),
+            ev(4, 5, get(), val("a")),
+        ];
+        assert!(!check_key(&h));
+    }
+
+    /// Overlapping with the put, the read may see either value.
+    #[test]
+    fn concurrent_read_may_see_either_value() {
+        for seen in ["a", "b"] {
+            let h = [
+                ev(0, 1, put("a"), Reply::Done),
+                ev(2, 6, put("b"), Reply::Done),
+                ev(3, 5, get(), val(seen)),
+            ];
+            assert!(check_key(&h), "read {seen}");
+        }
+    }
+
+    /// Two cas from the same value can't both win.
+    #[test]
+    fn double_cas_is_rejected() {
+        let cas = |new: &str| Op::Cas {
+            key: "k".into(),
+            expect: Some("a".into()),
+            new: Some(new.into()),
+        };
+        let h = [
+            ev(0, 1, put("a"), Reply::Done),
+            ev(2, 5, cas("b"), Reply::Cas(true)),
+            ev(3, 6, cas("c"), Reply::Cas(true)),
+        ];
+        assert!(!check_key(&h));
+        let mut fixed = h.clone();
+        fixed[2].result = Some(Reply::Cas(false));
+        assert!(check_key(&fixed));
+    }
+
+    /// A write that timed out may have happened, at any time after it was
+    /// sent, or never: reads on both sides of it are fine. Reading it, then
+    /// not reading it, is not.
+    #[test]
+    fn pending_write_may_or_may_not_take_effect() {
+        let before = [pending(0, put("x"))];
+        assert!(check_key(&[before[0].clone(), ev(5, 6, get(), val("x"))]));
+        assert!(check_key(&[
+            before[0].clone(),
+            ev(5, 6, get(), Reply::Value(None))
+        ]));
+        let flicker = [
+            before[0].clone(),
+            ev(5, 6, get(), val("x")),
+            ev(7, 8, get(), Reply::Value(None)),
+        ];
+        assert!(!check_key(&flicker));
+        // And it can't take effect before it was sent.
+        let early = [ev(0, 1, get(), val("x")), pending(2, put("x"))];
+        assert!(!check_key(&early));
+    }
+
+    /// A write acknowledged and then lost: the later read doesn't see it.
+    #[test]
+    fn lost_write_is_rejected() {
+        let h = [
+            ev(0, 1, put("a"), Reply::Done),
+            ev(2, 3, put("b"), Reply::Done),
+            ev(4, 5, get(), val("b")),
+            ev(6, 7, get(), val("a")),
+        ];
+        assert!(!check_key(&h));
+    }
+
+    /// 14 concurrent writers, then two reads that no order can explain.
+    /// Without the cache the search tries all 14! orders of the writes
+    /// before giving up; with it, each of the 2^14 subsets is tried once per
+    /// value.
+    #[test]
+    fn wide_concurrency_is_tractable() {
+        let mut h: Vec<Event> = (0..14)
+            .map(|i| ev(i, 1_000, put(&i.to_string()), Reply::Done))
+            .collect();
+        h.push(ev(2_000, 2_001, get(), val("7")));
+        assert!(check_key(&h));
+        h.push(ev(2_002, 2_003, get(), val("8")));
+        assert!(!check_key(&h));
+    }
+}
