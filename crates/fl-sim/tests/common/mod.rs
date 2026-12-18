@@ -62,6 +62,22 @@ impl Cluster {
         }
     }
 
+    /// Node `i` loses power (unsynced writes may be lost or torn) and
+    /// restarts from its disk.
+    pub fn restart(&mut self, i: usize) {
+        let n = self.nodes.len() as u32;
+        let env = &mut self.envs[i];
+        env.crash();
+        let cfg = Config {
+            id: i as u32,
+            peers: (0..n).filter(|&p| p != i as u32).collect(),
+            election_timeout: 150 * MS,
+            heartbeat: 30 * MS,
+            max_batch: 64,
+        };
+        self.nodes[i] = Node::open(cfg, env).unwrap();
+    }
+
     /// Runs for `ms` simulated milliseconds, a millisecond at a time.
     pub fn run(&mut self, ms: u64) {
         for _ in 0..ms {

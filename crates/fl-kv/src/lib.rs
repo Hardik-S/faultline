@@ -6,7 +6,9 @@
 //! a retry that finds its first attempt already applied gets that reply back
 //! instead of being applied twice (D6).
 
+use fl_raft::node::Node;
 use std::collections::BTreeMap;
+use std::io;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -47,7 +49,7 @@ pub enum Reply {
     Cas(bool),
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct Kv {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     // ponytail: one entry per client, kept forever. Fine for a bounded set of
@@ -96,6 +98,56 @@ impl Kv {
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.data.get(key).map(Vec::as_slice)
+    }
+}
+
+/// One command applied, at its log index. `reply` is `None` for a late
+/// duplicate (see `Kv::apply`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub index: u64,
+    pub cmd: Command,
+    pub reply: Option<Reply>,
+}
+
+/// A node's state machine: applies its committed entries in log order,
+/// each exactly once. A restarted node starts a fresh `Replica` and
+/// re-applies its log from index 1 as it relearns the commit index.
+// ponytail: no snapshots yet, so a restart replays the whole log. D5's
+// snapshots will let it start from the snapshot's index instead.
+#[derive(Default)]
+pub struct Replica {
+    pub kv: Kv,
+    applied: u64,
+}
+
+impl Replica {
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// Applies everything `node` has committed since the last call.
+    pub fn apply(&mut self, node: &Node) -> io::Result<Vec<Applied>> {
+        let mut out = Vec::new();
+        while self.applied < node.commit_index() {
+            let index = self.applied + 1;
+            let entry = &node.log().entries_from(index, 1)[0];
+            self.applied = index;
+            if entry.data.is_empty() {
+                continue; // a leader's no-op
+            }
+            // Only a Replica proposes, so a committed entry that doesn't
+            // decode was corrupted, and guessing would fork the replicas.
+            let cmd = Command::decode(&entry.data).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("committed entry {index} is not a command"),
+                )
+            })?;
+            let reply = self.kv.apply(&cmd);
+            out.push(Applied { index, cmd, reply });
+        }
+        Ok(out)
     }
 }
 
