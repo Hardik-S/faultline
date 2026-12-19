@@ -23,6 +23,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 
 const MS: Nanos = 1_000_000;
 /// Simulated time per run.
@@ -60,7 +61,8 @@ struct Slot {
     disk: SimDisk,
     /// `None` while crashed.
     node: Option<Node>,
-    /// When a crashed node comes back.
+    /// When a crashed node comes back. `Nanos::MAX` for a node taken out
+    /// because its disk rotted.
     restart_at: Nanos,
     /// Committed entries of this node already compared with `committed`.
     checked: u64,
@@ -104,6 +106,11 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
+    /// Now and then a crashed node's disk rots: one bit of synced data
+    /// flips before it restarts (D7). At most one node per run. The node
+    /// must notice and refuse to start, and it then stays down, as an
+    /// operator would take it out; a majority still has intact disks.
+    pub rot: bool,
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -124,8 +131,23 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// it heals, or one link is cut one way, or one node is cut off both ways,
 /// or the cluster splits in two.
 ///
-/// Returns a hash of the event trace, or the first violation.
+/// Returns a hash of the event trace, or the first violation. If a disk
+/// rotted, the violation says where: the likely cause.
 pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
+    let mut rotted = None;
+    run(seed, n, faults, &mut rotted).map_err(|e| match rotted {
+        Some((node, file, at)) => format!("{e}\n  (node {node}'s {file} rotted at byte {at})"),
+        None => e,
+    })
+}
+
+/// `rotted`: the one node whose disk rotted, if any, and where.
+fn run(
+    seed: u64,
+    n: u32,
+    faults: Faults,
+    rotted: &mut Option<(NodeId, String, usize)>,
+) -> Result<u64, String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // Small batches split a new leader's inherited entries from its no-op,
     // the only way an old-term entry gets acked on its own (Figure 8).
@@ -301,13 +323,23 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
             };
             let r = match slot.node.as_mut() {
                 Some(node) => node.tick(&mut env),
-                None => Node::open(config(due as NodeId, n, max_batch), &mut env).map(|node| {
-                    slot.node = Some(node);
-                    slot.checked = 0; // the commit index restarts at 0
-                    slot.replica = Replica::default(); // and replays the log
-                    slot.reads.clear(); // reads in flight died with it
-                    slot.ready.clear();
-                }),
+                None => match Node::open(config(due as NodeId, n, max_batch), &mut env) {
+                    // Detected: take the node out for good.
+                    Err(e)
+                        if e.kind() == io::ErrorKind::InvalidData
+                            && rotted.as_ref().is_some_and(|r| r.0 == due as NodeId) =>
+                    {
+                        slot.restart_at = Nanos::MAX;
+                        Ok(())
+                    }
+                    r => r.map(|node| {
+                        slot.node = Some(node);
+                        slot.checked = 0; // the commit index restarts at 0
+                        slot.replica = Replica::default(); // and replays the log
+                        slot.reads.clear(); // reads in flight died with it
+                        slot.ready.clear();
+                    }),
+                },
             };
             ("tick", now, due).hash(&mut trace);
             (due as NodeId, r, env.outbox)
@@ -414,11 +446,16 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
 
         // Crash a random node now and then; it restarts from its disk later.
         if rng.random_bool(0.01) {
-            let victim = &mut slots[rng.random_range(0..n) as usize];
+            let v = rng.random_range(0..n);
+            let victim = &mut slots[v as usize];
             if victim.node.take().is_some() {
                 victim.disk.crash(&mut rng);
                 victim.restart_at = now + rng.random_range(MS..1_000 * MS);
                 ("crash", now).hash(&mut trace);
+                if faults.rot && rotted.is_none() && rng.random_bool(0.2) {
+                    *rotted = victim.disk.rot(&mut rng).map(|(file, at)| (v, file, at));
+                    ("rot", now, &*rotted).hash(&mut trace);
+                }
             }
         }
 

@@ -46,6 +46,24 @@ impl SimDisk {
         self.die_after = None;
     }
 
+    /// Bit rot (D7): flips one bit in the synced bytes of a random file, at
+    /// rest, as a bad sector would. Returns where, or `None` if nothing is
+    /// synced yet.
+    pub fn rot(&mut self, rng: &mut impl Rng) -> Option<(String, usize)> {
+        let synced: Vec<&String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.synced > 0)
+            .map(|(name, _)| name)
+            .collect();
+        let name = synced.get(rng.random_range(0..synced.len().max(1)))?;
+        let name = (*name).clone();
+        let f = self.files.get_mut(&name).expect("listed above");
+        let i = rng.random_range(0..f.synced);
+        f.data[i] ^= 1 << rng.random_range(0..8);
+        Some((name, i))
+    }
+
     pub fn is_dead(&self) -> bool {
         self.die_after == Some(0)
     }

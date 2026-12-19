@@ -310,3 +310,26 @@ fn power_loss_at_every_step_of_a_compaction() {
     }
     assert!(died >= 5, "power was lost in only {died} of the runs");
 }
+
+/// Rot changes exactly one bit, and only in bytes already synced.
+#[test]
+fn rot_flips_one_synced_bit() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+    let mut disk = SimDisk::default();
+    assert_eq!(disk.rot(&mut rng), None, "nothing synced yet");
+    disk.append("f", &[0; 16]).unwrap();
+    disk.sync("f").unwrap();
+    disk.append("f", &[0; 16]).unwrap(); // unsynced: never rots
+    for _ in 0..100 {
+        let before = disk.read("f").unwrap();
+        let (file, at) = disk.rot(&mut rng).unwrap();
+        let after = disk.read("f").unwrap();
+        assert_eq!((file.as_str(), at < 16), ("f", true));
+        let flipped: u32 = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum();
+        assert_eq!(flipped, 1);
+    }
+}

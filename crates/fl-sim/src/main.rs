@@ -1,5 +1,5 @@
 //! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES [--retry-new-seq]
-//! [--stale-reads]]`:
+//! [--stale-reads] [--rot]]`:
 //! runs each seed of the storage crash campaign, or with `--raft` the Raft
 //! and KV campaign on a cluster of that many nodes, prints the failing
 //! seeds, and exits 1 if any failed.
@@ -23,6 +23,7 @@ fn main() {
         lying_fsync: lying,
         retry_with_new_seq: has("--retry-new-seq"),
         stale_reads: has("--stale-reads"),
+        rot: has("--rot"),
     };
 
     let raft: Option<u32> = flag("--raft").map(|n| n.parse().expect("--raft takes a node count"));
