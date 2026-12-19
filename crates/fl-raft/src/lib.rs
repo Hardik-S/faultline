@@ -4,4 +4,5 @@
 
 pub mod log;
 pub mod node;
+pub mod snapshot;
 pub mod stable;
