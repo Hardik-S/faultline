@@ -41,7 +41,7 @@ that the checks have teeth are not listed; only bugs that were really there.
   the entry was on a majority only through node 0) or the vote it had
   cast, and voted again in the same term (seed 151). The ponytail in
   `wal.rs` had flagged the gap; the simulator showed what it costs.
-- **Fix:** the commit that adds this entry. After each sync the WAL appends and syncs a
+- **Fix:** 5440cca. After each sync the WAL appends and syncs a
   marker frame recording the length that sync made durable. On replay, a
   bad frame with a valid marker after it claiming more than the frame's
   offset is rot: `open` fails with `InvalidData` and leaves the file alone,

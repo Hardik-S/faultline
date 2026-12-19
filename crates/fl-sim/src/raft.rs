@@ -106,11 +106,6 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
-    /// Now and then a crashed node's disk rots: one bit of synced data
-    /// flips before it restarts (D7). At most one node per run. The node
-    /// must notice and refuse to start, and it then stays down, as an
-    /// operator would take it out; a majority still has intact disks.
-    pub rot: bool,
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -126,10 +121,13 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// Runs an `n`-node cluster for 20 simulated seconds on a lossy network (5%
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second. Each seed draws an
-/// AppendEntries batch size from 1 to 64. Three clients run gets, puts,
-/// deletes and cas on three keys. On 0.5% of events the partition changes:
-/// it heals, or one link is cut one way, or one node is cut off both ways,
-/// or the cluster splits in two.
+/// AppendEntries batch size from 1 to 64. On a fifth of crashes, if no disk
+/// has rotted yet this run, one bit of the victim's synced data flips before
+/// it restarts (D7): the node must refuse to open it, and it then stays down,
+/// as an operator would take it out, while a majority keeps intact disks.
+/// Three clients run gets, puts, deletes and cas on three keys. On 0.5% of
+/// events the partition changes: it heals, or one link is cut one way, or one
+/// node is cut off both ways, or the cluster splits in two.
 ///
 /// Returns a hash of the event trace, or the first violation. If a disk
 /// rotted, the violation says where: the likely cause.
@@ -452,7 +450,7 @@ fn run(
                 victim.disk.crash(&mut rng);
                 victim.restart_at = now + rng.random_range(MS..1_000 * MS);
                 ("crash", now).hash(&mut trace);
-                if faults.rot && rotted.is_none() && rng.random_bool(0.2) {
+                if rotted.is_none() && rng.random_bool(0.2) {
                     *rotted = victim.disk.rot(&mut rng).map(|(file, at)| (v, file, at));
                     ("rot", now, &*rotted).hash(&mut trace);
                 }
