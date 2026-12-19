@@ -85,6 +85,7 @@ fn messages_round_trip_and_reject_garbage() {
             prev_index: 0,
             prev_term: 0,
             commit: 0,
+            round: 0,
             entries: vec![],
         },
         Msg::Append {
@@ -92,6 +93,7 @@ fn messages_round_trip_and_reject_garbage() {
             prev_index: 7,
             prev_term: 3,
             commit: 6,
+            round: 12,
             entries: vec![
                 Entry {
                     term: 4,
@@ -107,6 +109,7 @@ fn messages_round_trip_and_reject_garbage() {
             term: u64::MAX,
             success: true,
             index: 9,
+            round: 3,
         },
     ] {
         assert_eq!(Msg::decode(&m.encode()), Some(m.clone()));
@@ -131,10 +134,11 @@ fn messages_round_trip_and_reject_garbage() {
         prev_index: 0,
         prev_term: 0,
         commit: 0,
+        round: 0,
         entries: vec![],
     }
     .encode();
-    short[33] = 1; // the count, after the tag and four u64 fields
+    short[41] = 1; // the count, after the tag and five u64 fields
     assert_eq!(Msg::decode(&short), None);
 }
 

@@ -109,6 +109,7 @@ fn old_term_entry_on_a_majority_waits_for_the_noop() {
         term: 4,
         success: true,
         index,
+        round: 0,
     };
     for from in [2, 3] {
         step(&mut node, from, acked(2)).unwrap();

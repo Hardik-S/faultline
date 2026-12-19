@@ -1,6 +1,6 @@
 //! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4),
 //! with PreVote, CheckQuorum and the leader lease on votes (Ongaro's thesis
-//! §6.2, §9.6).
+//! §6.2, §9.6), and ReadIndex reads (§6.4).
 //!
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
@@ -65,6 +65,8 @@ pub enum Msg {
         prev_term: u64,
         /// The leader's commit index.
         commit: u64,
+        /// The leader's ReadIndex round when it sent this; echoed in the ack.
+        round: u64,
         entries: Vec<Entry>,
     },
     /// On success, `index` is the last entry the follower now matches. On
@@ -73,6 +75,8 @@ pub enum Msg {
         term: u64,
         success: bool,
         index: u64,
+        /// The `round` of the Append this answers.
+        round: u64,
     },
 }
 
@@ -104,6 +108,14 @@ pub struct Node {
     quorum_check_at: Nanos,
     /// When we last heard from a leader of our term (or were one).
     leader_seen_at: Option<Nanos>,
+    /// ReadIndex: bumped for each read, and carried by every Append sent
+    /// after it, so an ack of round `r` answers a message sent after read `r`
+    /// arrived.
+    round: u64,
+    /// Per peer, the highest round it acked in our current term, while leader.
+    acked: BTreeMap<NodeId, u64>,
+    /// Reads waiting for a majority to ack their round: `(term, round, index)`.
+    reads: Vec<(u64, u64, u64)>,
 }
 
 impl Node {
@@ -124,6 +136,9 @@ impl Node {
             heard: BTreeSet::new(),
             quorum_check_at: 0,
             leader_seen_at: None,
+            round: 0,
+            acked: BTreeMap::new(),
+            reads: Vec::new(),
         };
         node.reset_election_timer(env);
         Ok(node)
@@ -168,6 +183,47 @@ impl Node {
         // A one-node cluster commits on its own write.
         self.advance_commit();
         Ok(Some(self.log.last_index()))
+    }
+
+    /// Starts a ReadIndex read (thesis §6.4) and returns its id, or `None`
+    /// if this node can't serve reads now: it doesn't lead, or nothing from
+    /// its own term is committed yet, so its commit index may be behind what
+    /// an earlier leader committed.
+    ///
+    /// The read's index is the current commit index. It becomes ready (see
+    /// `ready_reads`) once a majority has acked a heartbeat sent after now,
+    /// which proves no newer leader existed when the read arrived. Serve it
+    /// from the state machine once that has applied through the index.
+    pub fn read_index(&mut self, env: &mut dyn Env) -> Option<u64> {
+        if self.role != Role::Leader || self.log.term_at(self.commit) != Some(self.term()) {
+            return None;
+        }
+        self.round += 1;
+        self.reads.push((self.term(), self.round, self.commit));
+        for p in self.cfg.peers.clone() {
+            self.send_append(env, p);
+        }
+        Some(self.round)
+    }
+
+    /// Takes the reads that are confirmed, as `(id, index)`. A read started
+    /// in a term this node no longer leads is dropped: its client times out.
+    pub fn ready_reads(&mut self) -> Vec<(u64, u64)> {
+        let (term, leading) = (self.term(), self.role == Role::Leader);
+        self.reads.retain(|&(t, _, _)| leading && t == term);
+        // The round a majority has reached, counting our own (every round).
+        let mut rounds: Vec<u64> = self
+            .cfg
+            .peers
+            .iter()
+            .map(|p| self.acked.get(p).copied().unwrap_or(0))
+            .collect();
+        rounds.push(self.round);
+        rounds.sort_unstable_by(|a, b| b.cmp(a));
+        let confirmed = rounds[rounds.len() / 2];
+        let (ready, waiting) = self.reads.iter().partition(|&&(_, r, _)| r <= confirmed);
+        self.reads = waiting;
+        ready.into_iter().map(|(_, r, i)| (r, i)).collect()
     }
 
     /// Call once `env.now() >= deadline()`.
@@ -338,6 +394,7 @@ impl Node {
                 prev_index,
                 prev_term,
                 commit,
+                round,
                 entries,
             } => {
                 if t < term {
@@ -346,6 +403,7 @@ impl Node {
                         term,
                         success: false,
                         index: 0,
+                        round,
                     };
                     send(env, from, &ack);
                     return Ok(());
@@ -365,6 +423,7 @@ impl Node {
                         term,
                         success: true,
                         index: last_new,
+                        round,
                     }
                 } else {
                     // Either we're short, or `prev` conflicts: in both cases
@@ -374,6 +433,7 @@ impl Node {
                         term,
                         success: false,
                         index: hint,
+                        round,
                     }
                 };
                 send(env, from, &ack);
@@ -382,11 +442,16 @@ impl Node {
                 term: t,
                 success,
                 index,
+                round,
             } => {
                 if self.role != Role::Leader || t != term {
                     return Ok(());
                 }
                 self.heard.insert(from);
+                // Success or not, an ack in our term means `from` still
+                // takes us as leader, which is all a ReadIndex round asks.
+                let acked = self.acked.entry(from).or_default();
+                *acked = (*acked).max(round);
                 let Some(p) = self.progress.get_mut(&from) else {
                     return Ok(());
                 };
@@ -419,6 +484,7 @@ impl Node {
         }
         self.role = Role::Leader;
         self.heard.clear();
+        self.acked.clear();
         self.quorum_check_at = env.now() + self.cfg.election_timeout;
         let next = self.log.last_index() + 1;
         self.progress = self
@@ -467,6 +533,7 @@ impl Node {
             prev_index,
             prev_term: self.log.term_at(prev_index).expect("next <= last + 1"),
             commit: self.commit,
+            round: self.round,
             entries: self.log.entries_from(p.next, self.cfg.max_batch).to_vec(),
         };
         send(env, to, &msg);
@@ -516,16 +583,19 @@ impl Msg {
                 prev_index,
                 prev_term,
                 commit,
+                round,
                 entries,
             } => {
                 let n = entries.len() as u64;
-                (2, vec![*term, *prev_index, *prev_term, *commit, n], entries)
+                let fields = vec![*term, *prev_index, *prev_term, *commit, *round, n];
+                (2, fields, entries)
             }
             Msg::AppendAck {
                 term,
                 success,
                 index,
-            } => (3, vec![*term, u64::from(*success), *index], &[]),
+                round,
+            } => (3, vec![*term, u64::from(*success), *index, *round], &[]),
             Msg::PreVote {
                 term,
                 last_log_index,
@@ -559,8 +629,8 @@ impl Msg {
                 granted: r.bool()?,
             },
             2 => {
-                let (term, prev_index, prev_term, commit) =
-                    (r.word()?, r.word()?, r.word()?, r.word()?);
+                let (term, prev_index, prev_term, commit, round) =
+                    (r.word()?, r.word()?, r.word()?, r.word()?, r.word()?);
                 let mut entries = Vec::new();
                 for _ in 0..r.word()? {
                     let term = r.word()?;
@@ -575,6 +645,7 @@ impl Msg {
                     prev_index,
                     prev_term,
                     commit,
+                    round,
                     entries,
                 }
             }
@@ -582,6 +653,7 @@ impl Msg {
                 term: r.word()?,
                 success: r.bool()?,
                 index: r.word()?,
+                round: r.word()?,
             },
             4 => Msg::PreVote {
                 term: r.word()?,
