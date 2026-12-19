@@ -17,6 +17,9 @@ pub struct Cluster {
     pub nodes: Vec<Node>,
     /// `(from, to)` links that drop everything.
     pub cut: BTreeSet<(u32, u32)>,
+    /// How far each node's clock moves per real millisecond: `MS` keeps it
+    /// in step, `MS / 4` makes it run at a quarter speed.
+    pub clock_step: Vec<u64>,
 }
 
 impl Cluster {
@@ -59,6 +62,7 @@ impl Cluster {
             envs,
             nodes,
             cut: BTreeSet::new(),
+            clock_step: vec![MS; n as usize],
         }
     }
 
@@ -83,7 +87,7 @@ impl Cluster {
         for _ in 0..ms {
             let mut mail = Vec::new();
             for (i, (env, node)) in self.envs.iter_mut().zip(&mut self.nodes).enumerate() {
-                env.now += MS;
+                env.now += self.clock_step[i];
                 node.tick(env).unwrap();
                 mail.extend(env.outbox.drain(..).map(|(to, m)| (i as u32, to, m)));
             }

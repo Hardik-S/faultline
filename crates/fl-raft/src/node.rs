@@ -116,6 +116,10 @@ pub struct Node {
     acked: BTreeMap<NodeId, u64>,
     /// Reads waiting for a majority to ack their round: `(term, round, index)`.
     reads: Vec<(u64, u64, u64)>,
+    /// For `lease_read` only: when each round not yet confirmed was sent,
+    /// and the lease the latest confirmed round grants.
+    round_sent: BTreeMap<u64, Nanos>,
+    lease_until: Nanos,
 }
 
 impl Node {
@@ -139,6 +143,8 @@ impl Node {
             round: 0,
             acked: BTreeMap::new(),
             reads: Vec::new(),
+            round_sent: BTreeMap::new(),
+            lease_until: 0,
         };
         node.reset_election_timer(env);
         Ok(node)
@@ -198,7 +204,7 @@ impl Node {
         if self.role != Role::Leader || self.log.term_at(self.commit) != Some(self.term()) {
             return None;
         }
-        self.round += 1;
+        self.new_round(env.now());
         self.reads.push((self.term(), self.round, self.commit));
         for p in self.cfg.peers.clone() {
             self.send_append(env, p);
@@ -211,7 +217,14 @@ impl Node {
     pub fn ready_reads(&mut self) -> Vec<(u64, u64)> {
         let (term, leading) = (self.term(), self.role == Role::Leader);
         self.reads.retain(|&(t, _, _)| leading && t == term);
-        // The round a majority has reached, counting our own (every round).
+        let confirmed = self.confirmed_round();
+        let (ready, waiting) = self.reads.iter().partition(|&&(_, r, _)| r <= confirmed);
+        self.reads = waiting;
+        ready.into_iter().map(|(_, r, i)| (r, i)).collect()
+    }
+
+    /// The round a majority has acked, counting our own (every round).
+    fn confirmed_round(&self) -> u64 {
         let mut rounds: Vec<u64> = self
             .cfg
             .peers
@@ -220,10 +233,27 @@ impl Node {
             .collect();
         rounds.push(self.round);
         rounds.sort_unstable_by(|a, b| b.cmp(a));
-        let confirmed = rounds[rounds.len() / 2];
-        let (ready, waiting) = self.reads.iter().partition(|&&(_, r, _)| r <= confirmed);
-        self.reads = waiting;
-        ready.into_iter().map(|(_, r, i)| (r, i)).collect()
+        rounds[rounds.len() / 2]
+    }
+
+    /// Starts a round: every Append from now on carries it.
+    fn new_round(&mut self, now: Nanos) {
+        self.round += 1;
+        self.round_sent.insert(self.round, now);
+    }
+
+    /// A lease read, the shortcut D5 rejects, kept so the simulator can show
+    /// why. Returns the commit index to serve a read at, with no round of its
+    /// own, while one election timeout hasn't passed since the latest round
+    /// a majority acked was sent. Those followers heard from us after that,
+    /// so they ignore vote requests until then by their own clocks: with
+    /// clocks that agree and nodes that never forget, no other leader can
+    /// exist yet. Drift breaks the first, a restart (which forgets when it
+    /// last heard from a leader) the second.
+    pub fn lease_read(&self, env: &mut dyn Env) -> Option<u64> {
+        let own_term = self.log.term_at(self.commit) == Some(self.term());
+        (self.role == Role::Leader && own_term && env.now() < self.lease_until)
+            .then_some(self.commit)
     }
 
     /// Call once `env.now() >= deadline()`.
@@ -247,6 +277,7 @@ impl Node {
                 self.quorum_check_at = env.now() + self.cfg.election_timeout;
             }
             self.leader_seen_at = Some(env.now());
+            self.new_round(env.now());
             for p in self.cfg.peers.clone() {
                 self.send_append(env, p);
             }
@@ -452,6 +483,12 @@ impl Node {
                 // takes us as leader, which is all a ReadIndex round asks.
                 let acked = self.acked.entry(from).or_default();
                 *acked = (*acked).max(round);
+                let confirmed = self.confirmed_round();
+                if let Some(&sent) = self.round_sent.get(&confirmed) {
+                    let until = sent + self.cfg.election_timeout;
+                    self.lease_until = self.lease_until.max(until);
+                }
+                self.round_sent = self.round_sent.split_off(&confirmed);
                 let Some(p) = self.progress.get_mut(&from) else {
                     return Ok(());
                 };
@@ -485,6 +522,8 @@ impl Node {
         self.role = Role::Leader;
         self.heard.clear();
         self.acked.clear();
+        self.round_sent.clear();
+        self.lease_until = 0;
         self.quorum_check_at = env.now() + self.cfg.election_timeout;
         let next = self.log.last_index() + 1;
         self.progress = self
