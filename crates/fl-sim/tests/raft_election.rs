@@ -59,6 +59,21 @@ fn retries_without_sessions_are_not_linearizable() {
     assert!(failed > 0);
 }
 
+/// And for reads: when any node answers a get from its own replica instead
+/// of a confirmed ReadIndex, some history shows a stale read.
+#[test]
+fn reads_without_read_index_are_not_linearizable() {
+    let faults = Faults {
+        stale_reads: true,
+        ..Faults::default()
+    };
+    let failed = (0..50)
+        .filter_map(|seed| run_raft(seed, 3, faults).err())
+        .filter(|e| e.contains("is not linearizable"))
+        .count();
+    assert!(failed > 0);
+}
+
 #[test]
 fn messages_round_trip_and_reject_garbage() {
     for m in [

@@ -100,6 +100,10 @@ pub struct Faults {
     /// the retry from a new request, and a write that had committed lands
     /// twice (what D6 prevents).
     pub retry_with_new_seq: bool,
+    /// Any live node answers a get at once from its own replica, without
+    /// ReadIndex: a follower behind the leader, or a deposed leader, serves
+    /// a stale value (what D5's ReadIndex prevents).
+    pub stale_reads: bool,
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -244,6 +248,13 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
                 op: history[index].op.clone(),
             };
             let r = match slot.node.as_mut() {
+                Some(_) if faults.stale_reads && matches!(cmd.op, Op::Get(_)) => {
+                    let value = slot.replica.kv.get(cmd.op.key());
+                    history[index].complete = Some(now);
+                    history[index].result = Some(Reply::Value(value.map(<[u8]>::to_vec)));
+                    client.waiting = None;
+                    Ok(false) // so the client's next request comes soon
+                }
                 // A get needs no log entry: ReadIndex confirms that this
                 // node still leads, and its replica answers.
                 Some(node) if matches!(cmd.op, Op::Get(_)) => {

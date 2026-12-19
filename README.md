@@ -8,12 +8,12 @@ A Raft-replicated key-value store on its own LSM storage engine. A deterministic
 |---|---|
 | `fl-env` | `Env` and `Disk` traits: the only way to reach time, randomness, network and disk |
 | `fl-storage` | WAL (CRC32C framing, atomic batches, torn-tail truncation), memtable flushed to SSTables (checksummed blocks, sparse index, bloom filter; any flipped bit is reported, never read back as data), a MANIFEST that makes a table live only once its record is synced, and size-tiered compaction whose "add the merged table, drop the inputs" commits as one MANIFEST record |
-| `fl-raft` | Leader election and log replication (Figure 2): term and vote synced to their own file, the log in its own WAL-framed file, AppendEntries with the consistency check, per-follower next/match, commit only through an entry of the leader's own term (§5.4.2), and votes only for up-to-date logs. PreVote (a cut-off node can't bump everyone's term), CheckQuorum (a leader without a majority steps down) and a leader lease on votes |
+| `fl-raft` | Leader election and log replication (Figure 2): term and vote synced to their own file, the log in its own WAL-framed file, AppendEntries with the consistency check, per-follower next/match, commit only through an entry of the leader's own term (§5.4.2), and votes only for up-to-date logs. PreVote (a cut-off node can't bump everyone's term), CheckQuorum (a leader without a majority steps down) and a leader lease on votes. ReadIndex reads: a leader serves a read only after a majority acks a heartbeat sent after it arrived, so a deposed leader can't serve a stale value |
 | `fl-kv` | The state machine: get, put, delete and cas, each tagged `(client, seq)`. A session table answers a retry with its first reply instead of applying it twice (D6). A `Replica` applies each node's committed entries in order and rebuilds after a restart by replaying the log |
 | `fl-check` | Linearizability checker: Wing & Gong's search with Lowe's memoisation, run per key (P-compositionality). Pending operations may take effect or not. A failure names the key and lists its operations |
-| `fl-sim` | Seeded simulator: a crashing disk, including power loss at any single disk call mid-write, mid-flush or mid-compaction (recovery must never lose an acknowledged write) a network whose messages go on one event queue with drop, delay, duplicate and one-way partition faults, and a Raft campaign that crashes, restarts and partitions nodes while three clients run KV operations with timeouts and retries. It fails any seed that breaks election safety, state machine safety or leader completeness, commits nothing, or whose client history is not linearizable |
+| `fl-sim` | Seeded simulator: a crashing disk, including power loss at any single disk call mid-write, mid-flush or mid-compaction (recovery must never lose an acknowledged write) a network whose messages go on one event queue with drop, delay, duplicate and one-way partition faults, and a Raft campaign that crashes, restarts and partitions nodes while three clients run KV operations with timeouts and retries (gets through ReadIndex, writes through the log). It fails any seed that breaks election safety, state machine safety or leader completeness, commits nothing, or whose client history is not linearizable |
 
-ReadIndex reads, snapshots, disk and clock faults in the Raft campaign, and the TCP server come next.
+Snapshots, disk and clock faults in the Raft campaign, and the TCP server come next.
 
 ## Run it
 
@@ -24,6 +24,7 @@ cargo run --release -p fl-sim -- --seeds 0..20 --lying-fsync   # a disk that lie
 cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000       # Raft safety on a 5-node cluster
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..200 --lying-fsync   # forgotten votes and log entries: nearly every seed fails
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --retry-new-seq # retries the session table can't see: most seeds fail linearizability
+cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --stale-reads   # any node answers gets from its own state: every seed fails
 ```
 
 A failing seed prints as `seed 18 step 26: ...`, and rerunning that seed replays the same run exactly.
