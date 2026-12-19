@@ -99,6 +99,66 @@ impl Kv {
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.data.get(key).map(Vec::as_slice)
     }
+
+    /// The whole state, for a Raft snapshot (D5): the data *and* the session
+    /// table. A snapshot without the sessions would forget which requests
+    /// were applied, and a retry arriving after it would be applied twice.
+    ///
+    /// Format: `version: u8 = 1 | count: u32 LE | (key, value)*` then
+    /// `count: u32 LE | (client: u64 LE, seq: u64 LE, reply)*`, with byte
+    /// strings as in commands and a reply as `0` + optional value, `1`, or
+    /// `2` + `0 | 1`.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
+        for (k, v) in &self.data {
+            put_bytes(&mut out, k);
+            put_bytes(&mut out, v);
+        }
+        out.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());
+        for (client, (seq, reply)) in &self.sessions {
+            out.extend_from_slice(&client.to_le_bytes());
+            out.extend_from_slice(&seq.to_le_bytes());
+            match reply {
+                Reply::Value(v) => {
+                    out.push(0);
+                    put_opt(&mut out, v);
+                }
+                Reply::Done => out.push(1),
+                Reply::Cas(matched) => out.extend_from_slice(&[2, u8::from(*matched)]),
+            }
+        }
+        out
+    }
+
+    /// `None` for anything that isn't exactly one well-formed snapshot.
+    pub fn restore(buf: &[u8]) -> Option<Kv> {
+        let mut r = Reader(buf);
+        if r.take(1)? != [VERSION] {
+            return None;
+        }
+        let mut kv = Kv::default();
+        for _ in 0..r.u32()? {
+            let (k, v) = (r.bytes()?, r.bytes()?);
+            kv.data.insert(k, v);
+        }
+        for _ in 0..r.u32()? {
+            let client = r.u64()?;
+            let seq = r.u64()?;
+            let reply = match r.take(1)?[0] {
+                0 => Reply::Value(r.opt()?),
+                1 => Reply::Done,
+                2 => match r.take(1)?[0] {
+                    0 => Reply::Cas(false),
+                    1 => Reply::Cas(true),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            kv.sessions.insert(client, (seq, reply));
+        }
+        r.0.is_empty().then_some(kv)
+    }
 }
 
 /// One command applied, at its log index. `reply` is `None` for a late
@@ -161,36 +221,25 @@ impl Command {
         let mut out = vec![VERSION];
         out.extend_from_slice(&self.client.to_le_bytes());
         out.extend_from_slice(&self.seq.to_le_bytes());
-        let bytes = |out: &mut Vec<u8>, b: &[u8]| {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        };
-        let opt = |out: &mut Vec<u8>, b: &Option<Vec<u8>>| match b {
-            None => out.push(0),
-            Some(b) => {
-                out.push(1);
-                bytes(out, b);
-            }
-        };
         match &self.op {
             Op::Get(k) => {
                 out.push(0);
-                bytes(&mut out, k);
+                put_bytes(&mut out, k);
             }
             Op::Put(k, v) => {
                 out.push(1);
-                bytes(&mut out, k);
-                bytes(&mut out, v);
+                put_bytes(&mut out, k);
+                put_bytes(&mut out, v);
             }
             Op::Delete(k) => {
                 out.push(2);
-                bytes(&mut out, k);
+                put_bytes(&mut out, k);
             }
             Op::Cas { key, expect, new } => {
                 out.push(3);
-                bytes(&mut out, key);
-                opt(&mut out, expect);
-                opt(&mut out, new);
+                put_bytes(&mut out, key);
+                put_opt(&mut out, expect);
+                put_opt(&mut out, new);
             }
         }
         out
@@ -202,8 +251,8 @@ impl Command {
         if r.take(1)? != [VERSION] {
             return None;
         }
-        let client = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
-        let seq = u64::from_le_bytes(r.take(8)?.try_into().ok()?);
+        let client = r.u64()?;
+        let seq = r.u64()?;
         let op = match r.take(1)?[0] {
             0 => Op::Get(r.bytes()?),
             1 => Op::Put(r.bytes()?, r.bytes()?),
@@ -219,6 +268,21 @@ impl Command {
     }
 }
 
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn put_opt(out: &mut Vec<u8>, b: &Option<Vec<u8>>) {
+    match b {
+        None => out.push(0),
+        Some(b) => {
+            out.push(1);
+            put_bytes(out, b);
+        }
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -228,8 +292,16 @@ impl<'a> Reader<'a> {
         Some(head)
     }
 
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
     fn bytes(&mut self) -> Option<Vec<u8>> {
-        let len = u32::from_le_bytes(self.take(4)?.try_into().ok()?);
+        let len = self.u32()?;
         Some(self.take(len as usize)?.to_vec())
     }
 
@@ -300,6 +372,38 @@ mod tests {
             kv.apply(&cmd(1, 3, Op::Get("x".into()))),
             Some(Reply::Value(None))
         );
+    }
+
+    /// A restored state answers like the original, retries included: a
+    /// put retried after the snapshot gets its saved reply and changes
+    /// nothing, where a state restored without sessions would apply it.
+    #[test]
+    fn snapshot_keeps_data_and_sessions() {
+        let mut kv = Kv::default();
+        kv.apply(&cmd(1, 1, put("x", "a")));
+        kv.apply(&cmd(2, 1, put("x", "b")));
+        kv.apply(&cmd(3, 4, Op::Get("x".into())));
+        kv.apply(&cmd(
+            4,
+            1,
+            Op::Cas {
+                key: "y".into(),
+                expect: None,
+                new: Some(vec![0, 255]),
+            },
+        ));
+        kv.apply(&cmd(5, 2, Op::Delete("z".into())));
+        let snap = kv.snapshot();
+        let mut restored = Kv::restore(&snap).unwrap();
+        assert_eq!(restored, kv);
+        assert_eq!(restored.apply(&cmd(1, 1, put("x", "a"))), Some(Reply::Done));
+        assert_eq!(restored.get(b"x"), Some(&b"b"[..]), "retry not reapplied");
+        assert_eq!(Kv::restore(&Kv::default().snapshot()), Some(Kv::default()));
+        assert_eq!(Kv::restore(&snap[..snap.len() - 1]), None);
+        let mut longer = snap.clone();
+        longer.push(0);
+        assert_eq!(Kv::restore(&longer), None);
+        assert_eq!(Kv::restore(&[]), None);
     }
 
     #[test]
