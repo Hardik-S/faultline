@@ -83,6 +83,9 @@ impl Clock {
 struct Slot {
     disk: SimDisk,
     clock: Clock,
+    /// A stop-the-world pause (D7) lasts until this real time: the node
+    /// handles no timer, message or request before it.
+    paused_until: Nanos,
     /// `None` while crashed.
     node: Option<Node>,
     /// When a crashed node comes back. `Nanos::MAX` for a node taken out
@@ -150,7 +153,8 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// it restarts (D7): the node must refuse to open it, and it then stays down,
 /// as an operator would take it out, while a majority keeps intact disks.
 /// Each node runs on its own clock, from a random offset at 0.8x to 1.25x
-/// real speed, so timeouts differ by up to 1.56x between nodes.
+/// real speed, so timeouts differ by up to 1.56x between nodes, and on 0.5%
+/// of events a random node pauses for up to 500 ms, like a stop-the-world GC.
 /// Three clients run gets, puts, deletes and cas on three keys. On 0.5% of
 /// events the partition changes: it heals, or one link is cut one way, or one
 /// node is cut off both ways, or the cluster splits in two.
@@ -190,6 +194,7 @@ fn run(
                 offset: rng.random_range(0..1_000 * MS),
                 rate: rng.random_range(800..=1250),
             },
+            paused_until: 0,
             disk: SimDisk {
                 lying_fsync: faults.lying_fsync,
                 ..SimDisk::default()
@@ -234,7 +239,8 @@ fn run(
                 let at = s
                     .node
                     .as_ref()
-                    .map_or(s.restart_at, |nd| s.clock.real(nd.deadline()).max(now));
+                    .map_or(s.restart_at, |nd| s.clock.real(nd.deadline()).max(now))
+                    .max(s.paused_until);
                 (at, i)
             })
             .min()
@@ -306,6 +312,8 @@ fn run(
                 op: history[index].op.clone(),
             };
             let r = match slot.node.as_mut() {
+                // Paused: the request sits unanswered and the client times out.
+                Some(_) if now < slot.paused_until => Ok(true),
                 Some(_) if faults.stale_reads && matches!(cmd.op, Op::Get(_)) => {
                     let value = slot.replica.kv.get(cmd.op.key());
                     history[index].complete = Some(now);
@@ -337,8 +345,12 @@ fn run(
         } else if msg.is_some() {
             let (_, m) = net.deliver().expect("next_at said a message is in flight");
             let slot = &mut slots[m.to as usize];
-            let Some(node) = slot.node.as_mut() else {
-                continue; // sent to a crashed node: lost
+            // ponytail: a paused node loses what arrives meanwhile, where a
+            // real one would find it queued on resume. The network already
+            // drops and delays, so this adds loss but no new orderings; a
+            // per-node inbox would add the burst of stale messages on resume.
+            let Some(node) = slot.node.as_mut().filter(|_| now >= slot.paused_until) else {
+                continue; // sent to a crashed or paused node: lost
             };
             let mut env = NodeEnv {
                 now: slot.clock.local(now),
@@ -493,6 +505,14 @@ fn run(
                     ("rot", now, &*rotted).hash(&mut trace);
                 }
             }
+        }
+
+        // Pause a random node now and then, as a long GC would. Its clock
+        // keeps running, so on resume its timers see the time jump.
+        if rng.random_bool(0.005) {
+            let v = rng.random_range(0..n) as usize;
+            slots[v].paused_until = now + rng.random_range(MS..500 * MS);
+            ("pause", now, v).hash(&mut trace);
         }
 
         if rng.random_bool(0.005) {
