@@ -44,8 +44,10 @@ fn torn_last_record_falls_back() {
     let mut s = Stable::open(&mut disk).unwrap();
     s.set(&mut disk, hs(2, Some(1))).unwrap();
     s.set(&mut disk, hs(3, None)).unwrap();
+    // Power fails before the last sync: its 16-byte sync marker never
+    // lands, and the record is cut short.
     let len = disk.read(FILE).unwrap().len() as u64;
-    disk.truncate(FILE, len - 1).unwrap();
+    disk.truncate(FILE, len - 16 - 1).unwrap();
     assert_eq!(Stable::open(&mut disk).unwrap().state(), hs(2, Some(1)));
 }
 
@@ -53,7 +55,7 @@ fn torn_last_record_falls_back() {
 #[test]
 fn well_framed_second_vote_is_an_error() {
     let mut disk = SimDisk::default();
-    let (log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
+    let (mut log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
     for voted in [1u32, 2] {
         let mut r = 7u64.to_le_bytes().to_vec();
         r.push(1);

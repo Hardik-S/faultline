@@ -31,8 +31,10 @@ fn torn_last_record_is_dropped() {
     let mut m = Manifest::open(&mut disk).unwrap();
     m.add(&mut disk, 1).unwrap();
     m.add(&mut disk, 2).unwrap();
+    // Power fails before the second add's sync: its sync marker (16 bytes)
+    // never lands, and the record itself is cut short.
     let len = disk.read(FILE).unwrap().len() as u64;
-    disk.truncate(FILE, len - 3).unwrap();
+    disk.truncate(FILE, len - 16 - 3).unwrap();
     assert_eq!(Manifest::open(&mut disk).unwrap().tables(), [1]);
 }
 
@@ -40,7 +42,7 @@ fn torn_last_record_is_dropped() {
 #[test]
 fn well_framed_garbage_is_an_error() {
     let mut disk = SimDisk::default();
-    let (log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
+    let (mut log, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
     log.append(&mut disk, b"not two u64s").unwrap();
     assert!(Manifest::open(&mut disk).is_err());
 }

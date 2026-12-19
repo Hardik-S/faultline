@@ -70,8 +70,10 @@ fn torn_cut_falls_back_to_the_old_log() {
     let mut log = Log::open(&mut disk).unwrap();
     log.append(&mut disk, 0, &[e(1, "a"), e(1, "b")]).unwrap();
     log.append(&mut disk, 1, &[e(3, "x")]).unwrap();
+    // Power fails before the last sync: its 16-byte sync marker never
+    // lands, and the record is cut short.
     let len = disk.read(FILE).unwrap().len() as u64;
-    disk.truncate(FILE, len - 1).unwrap();
+    disk.truncate(FILE, len - 16 - 1).unwrap();
     assert_eq!(terms(&Log::open(&mut disk).unwrap()), [1, 1]);
 }
 
@@ -79,7 +81,7 @@ fn torn_cut_falls_back_to_the_old_log() {
 #[test]
 fn well_framed_gap_is_an_error() {
     let mut disk = SimDisk::default();
-    let (wal, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
+    let (mut wal, _) = fl_storage::wal::Wal::open(&mut disk, FILE).unwrap();
     let mut r = 2u64.to_le_bytes().to_vec();
     r.extend_from_slice(&1u64.to_le_bytes());
     wal.append(&mut disk, &r).unwrap();

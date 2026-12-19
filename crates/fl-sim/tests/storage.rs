@@ -25,7 +25,7 @@ fn lying_fsync_is_caught() {
 #[test]
 fn replay_stops_at_first_bad_record_and_truncates() {
     let mut disk = SimDisk::default();
-    let (wal, _) = Wal::open(&mut disk, "w").unwrap();
+    let (mut wal, _) = Wal::open(&mut disk, "w").unwrap();
     for r in [b"one".as_slice(), b"two", b"three"] {
         wal.append(&mut disk, r).unwrap();
     }
@@ -309,6 +309,65 @@ fn power_loss_at_every_step_of_a_compaction() {
         assert_eq!(all, expect, "after retrying, power lost after {k} calls");
     }
     assert!(died >= 5, "power was lost in only {died} of the runs");
+}
+
+/// Writes `records`, syncing after the first `synced` of them, and returns
+/// the disk and each record's offset.
+fn wal_with(records: &[&[u8]], synced: usize) -> (SimDisk, Vec<usize>) {
+    let mut disk = SimDisk::default();
+    let (mut wal, _) = Wal::open(&mut disk, "w").unwrap();
+    let mut at = Vec::new();
+    for (i, r) in records.iter().enumerate() {
+        at.push(disk.read("w").unwrap().len());
+        wal.append(&mut disk, r).unwrap();
+        if i + 1 == synced {
+            wal.sync(&mut disk).unwrap();
+        }
+    }
+    (disk, at)
+}
+
+fn flip(disk: &mut SimDisk, at: usize) {
+    let mut bytes = disk.read("w").unwrap();
+    bytes[at] ^= 1;
+    disk.truncate("w", 0).unwrap();
+    disk.append("w", &bytes).unwrap();
+}
+
+/// A flipped bit in a record that was synced is rot, not a torn tail: open
+/// fails and the file is left as it was, instead of dropping acknowledged
+/// records.
+#[test]
+fn rot_in_synced_data_is_an_error() {
+    let (mut disk, at) = wal_with(&[b"one", b"two", b"three"], 3);
+    flip(&mut disk, at[1] + 8);
+    let before = disk.read("w").unwrap();
+    let err = Wal::open(&mut disk, "w").err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(disk.read("w").unwrap(), before, "nothing truncated");
+}
+
+/// A crash can keep unsynced records after a torn one. With no sync marker
+/// after the bad record, it is still a torn tail: truncated, and the intact
+/// records after it are not replayed.
+#[test]
+fn torn_unsynced_tail_is_truncated() {
+    let (mut disk, at) = wal_with(&[b"one", b"two", b"three"], 1);
+    flip(&mut disk, at[1] + 8);
+    let (_, records) = Wal::open(&mut disk, "w").unwrap();
+    assert_eq!(records, [b"one".to_vec()]);
+    assert_eq!(disk.read("w").unwrap().len(), at[1]);
+}
+
+/// Rot in the last sync marker loses only the marker: every record before
+/// it is intact, and nothing after it was synced.
+#[test]
+fn rot_in_the_last_marker_loses_nothing() {
+    let (mut disk, _) = wal_with(&[b"one", b"two"], 2);
+    let len = disk.read("w").unwrap().len();
+    flip(&mut disk, len - 1);
+    let (_, records) = Wal::open(&mut disk, "w").unwrap();
+    assert_eq!(records, [b"one".to_vec(), b"two".to_vec()]);
 }
 
 /// Rot changes exactly one bit, and only in bytes already synced.
