@@ -8,14 +8,15 @@
 //! and for progress: someone is elected and something commits.
 //!
 //! The values proposed are KV commands from simulated clients, applied by a
-//! `fl_kv::Replica` on every node. At the end, what the clients saw is
-//! checked for linearizability with `fl_check` (D8).
+//! `fl_kv::Replica` on every node. Gets skip the log: the leader confirms
+//! them with ReadIndex and answers from its replica (D5). At the end, what
+//! the clients saw is checked for linearizability with `fl_check` (D8).
 
 use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
 use fl_check::Event;
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
-use fl_kv::{Command, Op, Replica};
+use fl_kv::{Command, Op, Replica, Reply};
 use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
@@ -64,6 +65,12 @@ struct Slot {
     /// Committed entries of this node already compared with `committed`.
     checked: u64,
     replica: Replica,
+    /// ReadIndex reads started on this node: read id -> (client, its
+    /// request's index in the history).
+    reads: BTreeMap<u64, (u64, usize)>,
+    /// Reads the node confirmed, as `(read id, index)`, waiting for the
+    /// replica to apply through `index`.
+    ready: Vec<(u64, u64)>,
 }
 
 /// A simulated client: one request at a time, retried with the same `seq`
@@ -137,6 +144,8 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
             restart_at: 0,
             checked: 0,
             replica: Replica::default(),
+            reads: BTreeMap::new(),
+            ready: Vec::new(),
         })
         .collect();
     let mut clients: Vec<Client> = (0..CLIENTS)
@@ -235,6 +244,15 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
                 op: history[index].op.clone(),
             };
             let r = match slot.node.as_mut() {
+                // A get needs no log entry: ReadIndex confirms that this
+                // node still leads, and its replica answers.
+                Some(node) if matches!(cmd.op, Op::Get(_)) => {
+                    let read = node.read_index(&mut env);
+                    if let Some(read) = read {
+                        slot.reads.insert(read, (client.id, index));
+                    }
+                    Ok(read.is_some())
+                }
                 Some(node) => node.propose(&mut env, cmd.encode()).map(|i| i.is_some()),
                 None => Ok(false),
             };
@@ -276,6 +294,8 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
                     slot.node = Some(node);
                     slot.checked = 0; // the commit index restarts at 0
                     slot.replica = Replica::default(); // and replays the log
+                    slot.reads.clear(); // reads in flight died with it
+                    slot.ready.clear();
                 }),
             };
             ("tick", now, due).hash(&mut trace);
@@ -327,7 +347,7 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
                 }
             }
         }
-        if let Some(node) = &slot.node {
+        if let Some(node) = slot.node.as_mut() {
             for i in slot.checked + 1..=node.commit_index() {
                 let e = &node.log().entries_from(i, 1)[0];
                 let (first, _) = committed
@@ -345,7 +365,7 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
             // Answer clients waiting on this node for what it just applied.
             let applied = slot
                 .replica
-                .apply(node)
+                .apply(&*node)
                 .map_err(|e| fail(now, format!("node {id}: {e}")))?;
             for a in applied {
                 let client = &mut clients[a.cmd.client as usize];
@@ -359,6 +379,26 @@ pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
                     client.at = now + rng.random_range(0..50 * MS);
                 }
             }
+
+            // Answer confirmed reads once the replica has caught up to them.
+            slot.ready.extend(node.ready_reads());
+            let applied = slot.replica.applied();
+            slot.ready.retain(|&(read, index)| {
+                if index > applied {
+                    return true;
+                }
+                if let Some((c, h)) = slot.reads.remove(&read) {
+                    let client = &mut clients[c as usize];
+                    if client.waiting == Some((h, id)) {
+                        let value = slot.replica.kv.get(history[h].op.key());
+                        history[h].complete = Some(now);
+                        history[h].result = Some(Reply::Value(value.map(<[u8]>::to_vec)));
+                        client.waiting = None;
+                        client.at = now + rng.random_range(0..50 * MS);
+                    }
+                }
+                false
+            });
         }
 
         // Crash a random node now and then; it restarts from its disk later.
