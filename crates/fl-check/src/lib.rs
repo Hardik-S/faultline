@@ -36,21 +36,44 @@ pub struct Violation {
     pub events: Vec<Event>,
 }
 
+/// One line per operation, readable without a debugger:
+/// `client 1  803.545 ms–803.546 ms  cas 1.1 -> 1.2  = ok`. Values print as
+/// text (lossily if they aren't UTF-8); `-` is an absent value.
 impl fmt::Display for Violation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key = String::from_utf8_lossy(&self.key);
         writeln!(f, "key {key:?} is not linearizable:")?;
         for e in &self.events {
-            let done = e.complete.map_or("pending".into(), |t| format!("{t}"));
-            let (invoke, op, result) = (e.invoke, &e.op, &e.result);
-            writeln!(
-                f,
-                "  client {} [{invoke}, {done}] {op:?} -> {result:?}",
-                e.client
-            )?;
+            let done = e.complete.map_or("pending".into(), ms);
+            let op = match &e.op {
+                Op::Get(_) => "get".into(),
+                Op::Put(_, v) => format!("put {}", text(Some(v))),
+                Op::Delete(_) => "delete".into(),
+                Op::Cas { expect, new, .. } => {
+                    format!("cas {} -> {}", text(expect.as_ref()), text(new.as_ref()))
+                }
+            };
+            let result = match &e.result {
+                None => "?".into(),
+                Some(Reply::Value(v)) => text(v.as_ref()),
+                Some(Reply::Done) => "ok".into(),
+                Some(Reply::Cas(true)) => "ok".into(),
+                Some(Reply::Cas(false)) => "mismatch".into(),
+            };
+            let span = format!("{}–{done}", ms(e.invoke));
+            writeln!(f, "  client {}  {span}  {op:<20} = {result}", e.client)?;
         }
         Ok(())
     }
+}
+
+/// Simulated nanoseconds as milliseconds, to the microsecond.
+fn ms(t: u64) -> String {
+    format!("{}.{:03} ms", t / 1_000_000, t / 1_000 % 1_000)
+}
+
+fn text(v: Option<&Vec<u8>>) -> String {
+    v.map_or("-".into(), |v| String::from_utf8_lossy(v).into_owned())
 }
 
 /// Checks a whole KV history, one key at a time. Returns the first key
@@ -312,7 +335,17 @@ mod tests {
         let v = check(&h).unwrap_err();
         assert_eq!(v.key, b"b");
         assert_eq!(v.events, [h[1].clone(), h[2].clone(), h[4].clone()]);
-        assert!(v.to_string().contains("key \"b\""));
+        assert_eq!(
+            v.to_string(),
+            [
+                "key \"b\" is not linearizable:",
+                "  client 0  0.000 ms–0.000 ms  put 1                = ok",
+                "  client 2  0.000 ms–0.000 ms  put 2                = ok",
+                "  client 4  0.000 ms–0.000 ms  get                  = 1",
+                "",
+            ]
+            .join("\n")
+        );
         assert_eq!(check(&h[..4]), Ok(()));
     }
 
