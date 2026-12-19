@@ -1,6 +1,6 @@
 use fl_raft::log::Entry;
 use fl_raft::node::Msg;
-use fl_sim::raft::{Faults, run_raft};
+use fl_sim::raft::{Clock, Faults, run_raft};
 
 #[test]
 fn same_seed_same_trace() {
@@ -202,4 +202,25 @@ fn votes_only_for_an_up_to_date_log() {
 #[test]
 fn late_vote_for_an_older_term_is_not_a_violation() {
     run_raft(1887, 3, Faults::default()).unwrap();
+}
+
+/// The simulator schedules a node's timer at `real(deadline)`: the first
+/// real time its drifting clock reads the deadline. Too early and the node
+/// would see its timer not yet due; too late and the run skips time.
+#[test]
+fn clock_real_is_the_first_time_the_node_reads_local() {
+    for rate in [800, 999, 1000, 1250] {
+        let c = Clock {
+            offset: 7_777,
+            rate,
+        };
+        for local in [0, 7_777, 7_778, 1_000_003, 123_456_789] {
+            let t = c.real(local);
+            assert!(c.local(t) >= local, "rate {rate} local {local}");
+            assert!(
+                t == 0 || c.local(t - 1) < local,
+                "rate {rate} local {local}"
+            );
+        }
+    }
 }

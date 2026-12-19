@@ -57,8 +57,32 @@ impl Env for NodeEnv<'_> {
     }
 }
 
+/// A node's own monotonic clock (D7): `offset + real * rate / 1000`. It
+/// never jumps or runs backwards, but nodes disagree on the time and on
+/// how long a timeout lasts.
+#[derive(Clone, Copy)]
+pub struct Clock {
+    pub offset: Nanos,
+    /// Ticks per 1,000 real ones.
+    pub rate: u64,
+}
+
+impl Clock {
+    /// What the node reads at real time `t`.
+    pub fn local(self, t: Nanos) -> Nanos {
+        self.offset + (u128::from(t) * u128::from(self.rate) / 1000) as Nanos
+    }
+
+    /// The first real time at which the node reads at least `local`.
+    pub fn real(self, local: Nanos) -> Nanos {
+        let d = u128::from(local.saturating_sub(self.offset));
+        d.saturating_mul(1000).div_ceil(u128::from(self.rate)) as Nanos
+    }
+}
+
 struct Slot {
     disk: SimDisk,
+    clock: Clock,
     /// `None` while crashed.
     node: Option<Node>,
     /// When a crashed node comes back. `Nanos::MAX` for a node taken out
@@ -125,6 +149,8 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// has rotted yet this run, one bit of the victim's synced data flips before
 /// it restarts (D7): the node must refuse to open it, and it then stays down,
 /// as an operator would take it out, while a majority keeps intact disks.
+/// Each node runs on its own clock, from a random offset at 0.8x to 1.25x
+/// real speed, so timeouts differ by up to 1.56x between nodes.
 /// Three clients run gets, puts, deletes and cas on three keys. On 0.5% of
 /// events the partition changes: it heals, or one link is cut one way, or one
 /// node is cut off both ways, or the cluster splits in two.
@@ -160,6 +186,10 @@ fn run(
     let fail = |now: Nanos, what: String| format!("seed {seed} t={}ms: {what}", now / MS);
     let mut slots: Vec<Slot> = (0..n)
         .map(|_| Slot {
+            clock: Clock {
+                offset: rng.random_range(0..1_000 * MS),
+                rate: rng.random_range(800..=1250),
+            },
             disk: SimDisk {
                 lying_fsync: faults.lying_fsync,
                 ..SimDisk::default()
@@ -198,7 +228,15 @@ fn run(
         let (at, due) = slots
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.node.as_ref().map_or(s.restart_at, Node::deadline), i))
+            .map(|(i, s)| {
+                // A deadline of "now" (a new leader's first heartbeat) can
+                // round to just before now; it is due at once, not earlier.
+                let at = s
+                    .node
+                    .as_ref()
+                    .map_or(s.restart_at, |nd| s.clock.real(nd.deadline()).max(now));
+                (at, i)
+            })
             .min()
             .expect("cluster is not empty");
         let (client_at, c) = clients
@@ -257,7 +295,7 @@ fn run(
             client.waiting = Some((index, to));
             let slot = &mut slots[to as usize];
             let mut env = NodeEnv {
-                now,
+                now: slot.clock.local(now),
                 rng: &mut rng,
                 disk: &mut slot.disk,
                 outbox: Vec::new(),
@@ -303,7 +341,7 @@ fn run(
                 continue; // sent to a crashed node: lost
             };
             let mut env = NodeEnv {
-                now,
+                now: slot.clock.local(now),
                 rng: &mut rng,
                 disk: &mut slot.disk,
                 outbox: Vec::new(),
@@ -314,7 +352,7 @@ fn run(
         } else {
             let slot = &mut slots[due];
             let mut env = NodeEnv {
-                now,
+                now: slot.clock.local(now),
                 rng: &mut rng,
                 disk: &mut slot.disk,
                 outbox: Vec::new(),
