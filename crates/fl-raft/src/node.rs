@@ -239,15 +239,26 @@ impl Node {
     /// The entry is committed once `commit_index()` reaches that index, here
     /// or on any later leader; it may also be lost if leadership changes first.
     pub fn propose(&mut self, env: &mut dyn Env, data: Vec<u8>) -> io::Result<Option<u64>> {
-        if self.role != Role::Leader {
+        self.propose_batch(env, vec![data])
+    }
+
+    /// Group commit: appends every item in `batch`, in order, with one log
+    /// sync and one round of AppendEntries, and returns the last one's
+    /// index (the others precede it). A server that proposes everything
+    /// that arrived during one loop turn pays one fsync for all of it,
+    /// instead of one per request.
+    pub fn propose_batch(
+        &mut self,
+        env: &mut dyn Env,
+        batch: Vec<Vec<u8>>,
+    ) -> io::Result<Option<u64>> {
+        if self.role != Role::Leader || batch.is_empty() {
             return Ok(None);
         }
-        let entry = Entry {
-            term: self.term(),
-            data,
-        };
+        let term = self.term();
+        let entries: Vec<Entry> = batch.into_iter().map(|data| Entry { term, data }).collect();
         self.log
-            .append(env.disk(), self.log.last_index(), &[entry])?;
+            .append(env.disk(), self.log.last_index(), &entries)?;
         for p in self.cfg.peers.clone() {
             self.send_append(env, p);
         }

@@ -230,44 +230,55 @@ fn node_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let wait = node.deadline().saturating_sub(env.now()).min(10 * MS);
-        match rx.recv_timeout(Duration::from_nanos(wait)) {
-            Ok(Event::Peer(from, msg)) => {
-                if let Err(e) = node.step(&mut env, from, &msg) {
-                    // A malformed message is the sender's bug, not ours.
-                    if e.kind() != io::ErrorKind::InvalidData {
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(Event::Client(conn, stream)) => {
-                clients.insert(conn, stream);
-            }
-            Ok(Event::Gone(conn)) => {
-                clients.remove(&conn);
-            }
-            Ok(Event::Request(conn, req)) => {
-                let answer = match Command::decode(&req) {
-                    None => Some(vec![MALFORMED]),
-                    Some(cmd) => {
-                        let started = if let Op::Get(key) = cmd.op {
-                            node.read_index(&mut env)
-                                .map(|id| reads.insert(id, (conn, key)))
-                                .is_some()
-                        } else {
-                            let key = (cmd.client, cmd.seq);
-                            node.propose(&mut env, cmd.encode())?
-                                .map(|_| writes.insert(key, conn))
-                                .is_some()
-                        };
-                        (!started).then(|| vec![NOT_LEADER])
-                    }
-                };
-                if let Some(a) = answer {
-                    answer_client(&mut clients, conn, &a);
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
+        // Wait for one event, then take whatever else is already queued,
+        // so the writes among them share one proposal (group commit).
+        let first = match rx.recv_timeout(Duration::from_nanos(wait)) {
+            Ok(ev) => Some(ev),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
+        };
+        // Writes to propose this turn: `((client, seq), connection, command)`.
+        let mut batch: Vec<((u64, u64), u64, Vec<u8>)> = Vec::new();
+        for ev in first.into_iter().chain(rx.try_iter().take(1024)) {
+            match ev {
+                Event::Peer(from, msg) => {
+                    if let Err(e) = node.step(&mut env, from, &msg) {
+                        // A malformed message is the sender's bug, not ours.
+                        if e.kind() != io::ErrorKind::InvalidData {
+                            return Err(e);
+                        }
+                    }
+                }
+                Event::Client(conn, stream) => {
+                    clients.insert(conn, stream);
+                }
+                Event::Gone(conn) => {
+                    clients.remove(&conn);
+                }
+                Event::Request(conn, req) => match Command::decode(&req) {
+                    None => answer_client(&mut clients, conn, &[MALFORMED]),
+                    Some(Command {
+                        op: Op::Get(key), ..
+                    }) => match node.read_index(&mut env) {
+                        Some(id) => {
+                            reads.insert(id, (conn, key));
+                        }
+                        None => answer_client(&mut clients, conn, &[NOT_LEADER]),
+                    },
+                    Some(cmd) => batch.push(((cmd.client, cmd.seq), conn, req)),
+                },
+            }
+        }
+        if !batch.is_empty() {
+            let data = batch.iter().map(|(_, _, req)| req.clone()).collect();
+            let leading = node.propose_batch(&mut env, data)?.is_some();
+            for (key, conn, _) in batch {
+                if leading {
+                    writes.insert(key, conn);
+                } else {
+                    answer_client(&mut clients, conn, &[NOT_LEADER]);
+                }
+            }
         }
         node.tick(&mut env)?;
         for (to, msg) in env.outbox.drain(..) {

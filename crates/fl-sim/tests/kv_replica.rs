@@ -3,6 +3,7 @@
 mod common;
 
 use common::Cluster;
+use fl_env::Disk;
 use fl_kv::{Applied, Command, Op, Replica, Reply};
 
 fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
@@ -155,4 +156,45 @@ fn a_follower_behind_the_snapshot_catches_up_through_it() {
     assert_eq!(replicas[f].applied(), c.nodes[l].commit_index());
     assert_eq!(replicas[f].kv, replicas[l].kv);
     assert_eq!(replicas[f].kv.get(b"y"), Some(&b"11"[..]));
+}
+
+/// A batch proposed at once lands in order, in one log write, and every
+/// replica applies it in that order. A follower can't take a batch.
+#[test]
+fn a_proposed_batch_commits_in_order() {
+    let put = |k: &str, v: &str| Op::Put(k.into(), v.into());
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    let mut replicas: Vec<Replica> = (0..3).map(|_| Replica::default()).collect();
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    let batch = vec![
+        cmd(1, 1, put("x", "a")),
+        cmd(2, 1, put("x", "b")),
+        cmd(3, 1, put("y", "c")),
+    ];
+    assert_eq!(
+        c.nodes[f]
+            .propose_batch(&mut c.envs[f], batch.clone())
+            .unwrap(),
+        None
+    );
+    let before = c.envs[l].disk.read(fl_raft::log::FILES[0]).unwrap().len();
+    let last = c.nodes[l]
+        .propose_batch(&mut c.envs[l], batch)
+        .unwrap()
+        .unwrap();
+    let after = c.envs[l].disk.read(fl_raft::log::FILES[0]).unwrap();
+    // One sync: three records then a single 16-byte sync marker.
+    let marker = u32::MAX.to_le_bytes();
+    let markers = after[before..].windows(4).filter(|w| *w == marker).count();
+    assert_eq!(markers, 1, "one sync for the batch");
+    c.run(100);
+    for i in 0..3 {
+        let applied = replicas[i].apply(&c.nodes[i]).unwrap();
+        let order: Vec<u64> = applied.iter().map(|a| a.cmd.client).collect();
+        assert_eq!(order, [1, 2, 3], "node {i}");
+        assert_eq!(applied.last().unwrap().index, last);
+        assert_eq!(replicas[i].kv.get(b"x"), Some(&b"b"[..]));
+    }
 }
