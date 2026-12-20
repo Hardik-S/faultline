@@ -140,6 +140,10 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
+    /// Snapshots keep the data but not the session table, so a node that
+    /// loads one forgets which requests it applied, and a retry arriving
+    /// after that is applied again (what `Kv::snapshot` documents).
+    pub snapshot_without_sessions: bool,
 }
 
 /// What a passing run reports.
@@ -513,7 +517,12 @@ fn run(
                     disk: &mut slot.disk,
                     outbox: Vec::new(),
                 };
-                node.take_snapshot(&mut env, applied, slot.replica.kv.snapshot())
+                let data = if faults.snapshot_without_sessions {
+                    slot.replica.kv.without_sessions().snapshot()
+                } else {
+                    slot.replica.kv.snapshot()
+                };
+                node.take_snapshot(&mut env, applied, data)
                     .map_err(|e| fail(now, format!("node {id}: {e}")))?;
                 slot.snap_index = applied;
                 ("snapshot", now, id, applied).hash(&mut trace);

@@ -131,6 +131,16 @@ impl Kv {
         out
     }
 
+    /// The data without the session table: the snapshot D6 forbids. Only
+    /// the simulator uses it, to show that the checks catch it.
+    #[doc(hidden)]
+    pub fn without_sessions(&self) -> Kv {
+        Kv {
+            data: self.data.clone(),
+            sessions: BTreeMap::new(),
+        }
+    }
+
     /// `None` for anything that isn't exactly one well-formed snapshot.
     pub fn restore(buf: &[u8]) -> Option<Kv> {
         let mut r = Reader(buf);
