@@ -6,13 +6,23 @@
 //! peer that is down is dropped, which Raft already tolerates.
 //!
 //! The first frame on a connection says who is calling: `0 | id: u32 LE`
-//! for a peer.
+//! for a peer, `1` for a client. A client then sends `fl_kv::Command`s,
+//! one at a time, and gets back one frame per command:
+//! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding);
+//! - `1`: this node doesn't lead (or can't serve reads yet): try another;
+//! - `2`: the command didn't decode.
+//!
+//! Writes are answered once applied; gets go through ReadIndex (D5). A
+//! request that loses its leader midway gets no answer, and the client
+//! times out and retries the same `(client, seq)` elsewhere: the session
+//! table makes that safe (D6).
 
 use crate::env::{FileDisk, OsEnv};
 use crate::frame;
 use fl_env::{Env, Nanos, NodeId};
-use fl_kv::Replica;
+use fl_kv::{Command, Op, Replica, Reply};
 use fl_raft::node::{self, Node, Role};
+use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -36,7 +46,15 @@ pub struct Config {
 
 enum Event {
     Peer(NodeId, Vec<u8>),
+    /// A client connected: its id here, and the stream to answer on.
+    Client(u64, TcpStream),
+    Request(u64, Vec<u8>),
+    Gone(u64),
 }
+
+pub const OK: u8 = 0;
+pub const NOT_LEADER: u8 = 1;
+pub const MALFORMED: u8 = 2;
 
 /// A running node. Dropping it doesn't stop it; `stop` does.
 pub struct Handle {
@@ -88,20 +106,21 @@ pub fn spawn(cfg: Config, listener: TcpListener) -> io::Result<Handle> {
 }
 
 fn accept_loop(listener: TcpListener, tx: Sender<Event>, stop: &AtomicBool) {
-    for stream in listener.incoming() {
+    for (conn, stream) in (0..).zip(listener.incoming()) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
         let Ok(stream) = stream else { continue };
         let tx = tx.clone();
         thread::spawn(move || {
-            let _ = read_loop(stream, tx);
+            let _ = read_loop(conn, stream, &tx);
+            let _ = tx.send(Event::Gone(conn));
         });
     }
 }
 
 /// Reads the hello, then forwards frames until the stream or the node ends.
-fn read_loop(mut stream: TcpStream, tx: Sender<Event>) -> io::Result<()> {
+fn read_loop(conn: u64, mut stream: TcpStream, tx: &Sender<Event>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let hello = frame::read(&mut stream)?.unwrap_or_default();
     match hello.as_slice() {
@@ -110,6 +129,17 @@ fn read_loop(mut stream: TcpStream, tx: Sender<Event>) -> io::Result<()> {
             while let Some(msg) = frame::read(&mut stream)? {
                 if tx.send(Event::Peer(from, msg)).is_err() {
                     break; // the node stopped
+                }
+            }
+        }
+        [1] => {
+            stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+            if tx.send(Event::Client(conn, stream.try_clone()?)).is_err() {
+                return Ok(());
+            }
+            while let Some(req) = frame::read(&mut stream)? {
+                if tx.send(Event::Request(conn, req)).is_err() {
+                    break;
                 }
             }
         }
@@ -166,6 +196,13 @@ fn node_loop(
     };
     let mut node = Node::open(raft, &mut env)?;
     let mut replica = Replica::default();
+    let mut clients: HashMap<u64, TcpStream> = HashMap::new();
+    // Writes proposed here, by `(client, seq)`: the connection to answer.
+    let mut writes: HashMap<(u64, u64), u64> = HashMap::new();
+    // ReadIndex reads started here: read id -> (connection, key).
+    let mut reads: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
+    // Confirmed reads `(id, index)` waiting for the replica to reach `index`.
+    let mut ready: Vec<(u64, u64)> = Vec::new();
     // One bounded queue per peer: when a peer can't keep up, its messages
     // are dropped here instead of piling up.
     let peers: Vec<Option<SyncSender<Vec<u8>>>> = cfg
@@ -193,6 +230,33 @@ fn node_loop(
                     }
                 }
             }
+            Ok(Event::Client(conn, stream)) => {
+                clients.insert(conn, stream);
+            }
+            Ok(Event::Gone(conn)) => {
+                clients.remove(&conn);
+            }
+            Ok(Event::Request(conn, req)) => {
+                let answer = match Command::decode(&req) {
+                    None => Some(vec![MALFORMED]),
+                    Some(cmd) => {
+                        let started = if let Op::Get(key) = cmd.op {
+                            node.read_index(&mut env)
+                                .map(|id| reads.insert(id, (conn, key)))
+                                .is_some()
+                        } else {
+                            let key = (cmd.client, cmd.seq);
+                            node.propose(&mut env, cmd.encode())?
+                                .map(|_| writes.insert(key, conn))
+                                .is_some()
+                        };
+                        (!started).then(|| vec![NOT_LEADER])
+                    }
+                };
+                if let Some(a) = answer {
+                    answer_client(&mut clients, conn, &a);
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -204,14 +268,51 @@ fn node_loop(
                 return Err(io::Error::other("peer writer died"));
             }
         }
-        replica.apply(&node)?;
+        for a in replica.apply(&node)? {
+            if let (Some(reply), Some(conn)) = (a.reply, writes.remove(&(a.cmd.client, a.cmd.seq)))
+            {
+                answer_client(&mut clients, conn, &ok(&reply));
+            }
+        }
         let applied = replica.applied();
+        ready.extend(node.ready_reads());
+        ready.retain(|&(id, index)| {
+            if index > applied {
+                return true;
+            }
+            if let Some((conn, key)) = reads.remove(&id) {
+                let value = replica.kv.get(&key).map(<[u8]>::to_vec);
+                answer_client(&mut clients, conn, &ok(&Reply::Value(value)));
+            }
+            false
+        });
+        if node.role() != Role::Leader {
+            // Its reads were dropped (see `ready_reads`), and its writes
+            // may never commit: those clients time out and retry.
+            reads.clear();
+            writes.clear();
+        }
         if applied >= node.snapshot().index + cfg.snap_every {
             node.take_snapshot(&mut env, applied, replica.kv.snapshot())?;
         }
         leader.store(node.role() == Role::Leader, Ordering::Relaxed);
     }
     Ok(())
+}
+
+fn ok(reply: &Reply) -> Vec<u8> {
+    let mut out = vec![OK];
+    out.extend_from_slice(&reply.encode());
+    out
+}
+
+/// A client that can't take its answer is dropped; it will reconnect.
+fn answer_client(clients: &mut HashMap<u64, TcpStream>, conn: u64, answer: &[u8]) {
+    if let Some(c) = clients.get_mut(&conn)
+        && frame::write(c, answer).is_err()
+    {
+        clients.remove(&conn);
+    }
 }
 
 #[cfg(test)]
@@ -259,6 +360,41 @@ mod tests {
         let l = wait_for_one_leader(&nodes);
         nodes.remove(l).stop().unwrap();
         wait_for_one_leader(&nodes);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// Puts, gets and a cas go through whichever node leads, wherever the
+    /// client starts. With the leader stopped, the cluster keeps serving, and everything written
+    /// before the stop reads back.
+    #[test]
+    fn clients_read_their_writes_across_a_leader_stop() {
+        let mut nodes = cluster("kv", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(1, addrs.clone());
+        for i in 0..20u32 {
+            c.put(format!("k{i}").as_bytes(), &i.to_le_bytes()).unwrap();
+        }
+        assert_eq!(c.get(b"k7").unwrap(), Some(7u32.to_le_bytes().to_vec()));
+        assert_eq!(c.get(b"nope").unwrap(), None);
+        let cas = Op::Cas {
+            key: b"k1".to_vec(),
+            expect: Some(1u32.to_le_bytes().to_vec()),
+            new: Some(b"one".to_vec()),
+        };
+        assert_eq!(c.call(cas).unwrap(), Reply::Cas(true));
+
+        let l = wait_for_one_leader(&nodes);
+        nodes.remove(l).stop().unwrap();
+        let mut c2 = crate::client::Client::new(2, addrs);
+        c2.put(b"after", b"stop").unwrap();
+        assert_eq!(c2.get(b"k1").unwrap(), Some(b"one".to_vec()));
+        for i in 2..20u32 {
+            let v = c2.get(format!("k{i}").as_bytes()).unwrap();
+            assert_eq!(v, Some(i.to_le_bytes().to_vec()), "k{i}");
+        }
+        assert_eq!(c.get(b"after").unwrap(), Some(b"stop".to_vec()));
         for node in nodes {
             node.stop().unwrap();
         }
