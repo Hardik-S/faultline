@@ -133,5 +133,197 @@ acknowledged is lost, no batch is half applied, nothing is reordered.
 2,000 seeds × 500 steps pass in CI. With `--lying-fsync`, every seed in
 0..20 fails, which shows the check isn't vacuous.
 
-*Part 2 covers Raft, reads, snapshots, client sessions, the fault model
-and the checker.*
+## 3. Raft (D5)
+
+`crates/fl-raft/src/node.rs` follows the paper's Figure 2, plus the
+additions from Ongaro's thesis that a partition-heavy simulator needs
+anyway. The term and vote live in their own append-only file
+(`stable.rs`), and each change is synced before any message that depends
+on it is sent. Otherwise a node could vote, crash before the vote was
+durable, and vote again in the same term for someone else.
+
+**Elections.** A follower waits a random time in `[T, 2T)` (T = 150 ms in
+the simulator, 300 ms over TCP), then runs **PreVote**: it asks whether
+it *would* win term + 1, without changing anyone's term. A node cut off
+from the cluster never collects a majority, so it never bumps its term,
+and when it reconnects it can't force a needless election. Votes go only
+to candidates whose log is at least as up to date (§5.4.1), so every
+leader holds every committed entry.
+
+**Staying leader, and stepping down.** While a follower hears from a live
+leader, it ignores vote requests (the thesis's leader lease on votes,
+§6.2): such a request comes from a node that can't hear the leader, and
+granting it would depose a working leader. **CheckQuorum** is the other
+half: a leader that hasn't heard from a majority within an election
+timeout steps down, so the lease never outlives a leader that is really
+gone.
+
+**Committing.** A leader commits the highest index a majority holds,
+*only if that entry is from its own term* (§5.4.2). Entries from earlier
+terms commit indirectly, through the no-op each new leader appends. The
+simulator draws the AppendEntries batch size from 1 to 64 per seed,
+because only small batches split a new leader's inherited entries from
+its no-op, the one way an old-term entry gets acked on its own. With the
+own-term check removed, that catches the Figure 8 bug on 4 of 2,000
+seeds at 3 nodes and 19 of 2,000 at 5 (measured at 593abe4). A scripted
+Figure 8 (c) test pins it down deterministically.
+
+**Appending.** An entry already present with the same term is the same
+entry (Log Matching), so `Log::append` skips it, and only the first
+entry whose term differs cuts the log. Cutting on mere presence would
+let a delayed, shorter AppendEntries erase entries a newer one had added
+and the leader had already counted toward a commit.
+
+**Pipelining.** `send_append` moves the follower's `next` past what it
+sends, so the next append carries only new entries. A lost append shows
+up as a failed consistency check on a later append or heartbeat, and the
+failure ack moves `next` back. Before this, every ack that found a
+follower behind started a fresh append from a stale `next`: a message
+storm that only showed up under load. Finding it is described in
+[bench.md](bench.md).
+
+### Reads: ReadIndex, and why there are no lease reads
+
+A get skips the log (thesis §6.4). The leader records its commit index
+and starts a new *round*. Every AppendEntries carries the current round,
+and every ack echoes it. The read is confirmed once a majority has acked
+a round sent after the read arrived: no newer leader existed at that
+moment, or that majority would have refused us. The leader serves the
+read from its replica once that has applied through the recorded index.
+A leader serves no reads until an entry of its own term has committed,
+since until then its commit index may be behind what an earlier leader
+committed.
+
+The teeth: `--stale-reads` lets any node answer gets from its own
+replica, and 297 of 300 seeds then fail linearizability.
+
+**Lease reads** skip the heartbeat round: they trust that no other leader
+can exist for one election timeout after a majority last acked. D5
+rejects them because that depends on bounded clock drift, and the
+simulator runs every node at 0.8x to 1.25x real speed. `Node::lease_read`
+exists only to show the problem. With the leader's clock at quarter
+speed, a scripted test gets a stale read, and the same test passes with
+clocks in step. In the random campaign lease reads failed 0 of 2,000
+seeds: the window is real but narrow. That is the honest argument for
+ReadIndex: the failure is rare enough to escape random testing, and bad
+enough to matter.
+
+### Snapshots and log compaction (§7)
+
+- **What a snapshot holds:** the KV data *and* the session table
+  (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
+  forgets which requests it applied, and a retry arriving later is
+  applied twice. With `--snapshot-without-sessions` that happens on 16 of
+  2,000 seeds at 3 nodes and 51 at 5. It's rare because a retry must
+  land on a node that loaded such a snapshot covering the retry's first
+  attempt, but it is exactly the bug D6 exists to prevent.
+- **Durability:** the latest snapshot is a record in its own WAL-framed
+  file. The last intact record wins, so a crash mid-save keeps the old
+  one. It is saved *before* the log is compacted behind it. A node that
+  opens to find its log starting before its snapshot finishes the
+  compaction, and one whose log starts after its snapshot is corrupt.
+- **Compaction without rename:** the log alternates between two files.
+  Compaction writes the surviving suffix to the other file under a
+  header (base index, base term, generation), syncs it, then empties the
+  old file. Emptying the old file is the commit point: if both files
+  hold records on open, the compaction never finished, and the older
+  generation (untouched, still whole) wins. Power loss at each of
+  compaction's 10 disk calls, for both files as the target, always
+  leaves the old log or the new one.
+- **InstallSnapshot:** when a follower's `next - 1` is below the leader's
+  base, the leader sends its snapshot instead of entries. The follower
+  saves it and compacts behind it, keeping any suffix that matches at the
+  snapshot's index. Its `Replica` loads the new state on its next
+  `apply`, the same path a restart takes. In CI's campaigns every node
+  snapshots every 5 to 40 entries, and followers install snapshots about
+  3,300 times per 2,000 seeds at 3 nodes and about 13,500 at 5.
+
+## 4. Clients and sessions (D6)
+
+Every command carries `(client, seq)`. A client has one request in flight
+and retries it, under the same seq, on another node after a timeout. The
+session table keeps each client's last seq and reply. A retry of an
+applied request gets the saved reply, and an older seq is a late
+duplicate that changes nothing. This is what makes retries safe when a
+leader dies after committing but before answering. The teeth:
+`--retry-new-seq` gives each retry a fresh seq, and 201 of 300 seeds then
+fail linearizability.
+
+Over TCP (`fl-server`) the same protocol runs as frames: a node that
+doesn't lead answers `NOT_LEADER` at once, writes are answered when
+applied, and gets go through ReadIndex. The blocking client drops a
+connection that timed out, so a late answer can never be read as the
+answer to a later request.
+
+## 5. The simulator's fault model (D7)
+
+Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
+
+- **Network:** 5% of messages dropped, 5% duplicated, and delays from 0.1
+  to 100 ms (heavy-tailed), which also reorders. On 0.5% of events the
+  partition changes: it heals, or one link is cut one way, or one node is
+  cut off both ways, or the cluster splits in two.
+- **Crashes:** a random node crashes on 1% of events and restarts up to a
+  second later, keeping only what it synced (plus torn tails).
+- **Bit rot:** on a fifth of crashes, if no disk has rotted yet this run,
+  one bit of the victim's synced data flips. The node must refuse to
+  open it, and it stays down, as an operator would take it out.
+- **Clocks:** each node runs from a random offset at 0.8x to 1.25x real
+  speed, so timeouts differ by up to 1.56x between nodes. On 0.5% of
+  events a node pauses for up to 500 ms, like a stop-the-world GC.
+- **Load:** three clients run gets, puts, deletes and cas on three keys,
+  with a 300 ms timeout and retries elsewhere.
+
+Two honest gaps, both marked `ponytail:` in `fl-sim/src/raft.rs`: client
+links don't suffer network faults (a lost reply looks like a slow one,
+so this hides less than it seems), and a paused node loses the messages
+sent to it meanwhile instead of finding them queued on resume. D8's
+liveness check (every pending operation finishes once faults heal) and
+D7's minimised failing trace are not built yet.
+
+## 6. What is checked (D8)
+
+After every event the simulator checks the Raft paper's safety
+properties (Figure 3):
+
+- **Election safety:** at most one leader per term.
+- **State machine safety:** no two nodes commit different entries at one
+  index (above each node's snapshot base).
+- **Leader completeness:** a new leader holds every entry committed in
+  an earlier term. Only *earlier* terms count: the first bug in BUGS.md
+  was the checker wrongly demanding all of them.
+
+It also checks progress: someone is elected and something commits. At the
+end, the clients' history goes to `fl-check`.
+
+### The linearizability checker
+
+`crates/fl-check` is Wing & Gong's search with Lowe's memoisation, the
+algorithm Porcupine implements. A history is linearizable if its
+operations can be put in one order that keeps real-time precedence (an
+operation that finished before another started comes first) and gives
+every completed operation the result it actually got. A pending
+operation, one that never got an answer, may take effect at any point
+after its invocation, or never. Keys are independent objects, so the
+history is checked one key at a time (P-compositionality). Lowe's memo of
+`(linearized set, state)` pairs already explored is what makes it
+practical: 14 concurrent writes on one key took over 60 s without it, and
+0.8 s with it. A failure names the key and prints its operations as text,
+with client, interval, op and result.
+
+### Every check has teeth
+
+A check that never fails proves nothing, so each one has a planted fault
+that it must catch. Each is a flag on `fl-sim` and a test in the suite:
+
+| Planted fault | What breaks | Caught (3 nodes) |
+|---|---|---|
+| `--lying-fsync` | forgotten votes and log entries | 300 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 297 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 201 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 16 / 2,000 |
+| own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
+
+Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
+only what was really wrong: a checker bug (#1) and a durability bug
+where bit rot was truncated as a torn tail (#2).
