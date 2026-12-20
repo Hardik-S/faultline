@@ -2,6 +2,8 @@
 
 A Raft-replicated key-value store on its own LSM storage engine. A deterministic simulator breaks it on purpose with partitions, crashes, clock skew and disk faults, and a linearizability checker verifies every history.
 
+> 2,000 seeds × 20 simulated seconds (about 400 linearizability-checked client ops each) pass at 3 and 5 nodes under drops, duplicates, reordering, partitions, crashes, bit rot, clock drift and GC pauses. Each of the 2 bugs the simulator found is in [BUGS.md](BUGS.md) with its replay seed. A 3-node localhost cluster does 2,426 ops/s at 50/50 reads/writes (p99 24 ms) and 3,151 ops/s at 95/5 (p99 18 ms): see [docs/bench.md](docs/bench.md).
+
 **Status:** storage engine, Raft (with PreVote, CheckQuorum, ReadIndex and snapshots), the KV state machine and the linearizability checker are in. The design is in [DECISIONS.md](DECISIONS.md). Each bug the simulator finds is logged in [BUGS.md](BUGS.md) with the seed that reproduces it.
 
 | Crate | State |
@@ -14,7 +16,7 @@ A Raft-replicated key-value store on its own LSM storage engine. A deterministic
 | `fl-server` | Real TCP mode, the second driver (D2): one thread owns the node and decides, reader and writer threads only move frames, and a slow or dead peer costs dropped messages, never a stalled loop. A file-backed `Disk`, a client protocol (writes answered once applied, gets through ReadIndex, `NOT_LEADER` to redirect) and a blocking client that retries under the same `(client, seq)` |
 | `fl-sim` | Seeded simulator: a crashing disk, including power loss at any single disk call mid-write, mid-flush or mid-compaction (recovery must never lose an acknowledged write), bit rot at rest in synced data, a network whose messages go on one event queue with drop, delay, duplicate and one-way partition faults, and a Raft campaign that crashes, restarts and partitions nodes rots one bit of a crashed node's synced data (which it must refuse to open), runs every node on its own clock (0.8x to 1.25x real speed) and pauses nodes for up to 500 ms like a GC, while three clients run KV operations with timeouts and retries (gets through ReadIndex, writes through the log). Every node snapshots every 5 to 40 applied entries, so lagging nodes catch up through InstallSnapshot. It fails any seed that breaks election safety, state machine safety or leader completeness, commits nothing, or whose client history is not linearizable |
 
-Benchmarks come next.
+Benchmarks are in [docs/bench.md](docs/bench.md).
 
 ## Run it
 
