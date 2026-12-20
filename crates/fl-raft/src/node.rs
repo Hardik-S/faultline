@@ -70,6 +70,19 @@ pub enum Msg {
         round: u64,
         entries: Vec<Entry>,
     },
+    /// The leader's latest snapshot, for a follower that needs entries the
+    /// leader has compacted away (§7). Answered with an `AppendAck`.
+    // ponytail: the whole state in one message, resent every heartbeat
+    // until acked. Fine for small states; chunk it (offset, done) when a
+    // snapshot outgrows a message.
+    InstallSnapshot {
+        term: u64,
+        /// The last index the snapshot covers, and the term there.
+        index: u64,
+        snap_term: u64,
+        round: u64,
+        data: Vec<u8>,
+    },
     /// On success, `index` is the last entry the follower now matches. On
     /// failure, it is the highest index the leader should try as `prev` next.
     AppendAck {
@@ -524,6 +537,50 @@ impl Node {
                 };
                 send(env, from, &ack);
             }
+            Msg::InstallSnapshot {
+                term: t,
+                index,
+                snap_term,
+                round,
+                data,
+            } => {
+                if t < term {
+                    let ack = Msg::AppendAck {
+                        term,
+                        success: false,
+                        index: 0,
+                        round,
+                    };
+                    send(env, from, &ack);
+                    return Ok(());
+                }
+                self.role = Role::Follower;
+                self.leader_seen_at = Some(env.now());
+                self.reset_election_timer(env);
+                // A snapshot at or below our commit index tells us nothing
+                // (a duplicate, or one sent before our acks arrived). Past
+                // it, the snapshot replaces what we applied: save it, drop
+                // the log it covers (keeping any matching suffix), and the
+                // state machine loads it (see `snapshot`).
+                if index > self.commit {
+                    let snap = Snapshot {
+                        index,
+                        term: snap_term,
+                        data,
+                    };
+                    self.snapshots.save(env.disk(), snap)?;
+                    self.log.compact(env.disk(), index, snap_term)?;
+                    self.commit = index;
+                }
+                // Either way, we now match the leader through `index`.
+                let ack = Msg::AppendAck {
+                    term,
+                    success: true,
+                    index,
+                    round,
+                };
+                send(env, from, &ack);
+            }
             Msg::AppendAck {
                 term: t,
                 success,
@@ -622,6 +679,19 @@ impl Node {
             return;
         };
         let prev_index = p.next - 1;
+        if prev_index < self.log.base() {
+            // The follower needs entries we compacted away.
+            let snap = self.snapshots.latest();
+            let msg = Msg::InstallSnapshot {
+                term: self.term(),
+                index: snap.index,
+                snap_term: snap.term,
+                round: self.round,
+                data: snap.data.clone(),
+            };
+            send(env, to, &msg);
+            return;
+        }
         let msg = Msg::Append {
             term: self.term(),
             prev_index,
@@ -651,7 +721,7 @@ fn send(env: &mut dyn Env, to: NodeId, msg: &Msg) {
 
 // Wire format: `tag: u8`, then each field as `u64 LE` (a bool as 0 or 1).
 // Append then carries an entry count, and per entry `term`, `len` and `len`
-// bytes of data.
+// bytes of data. InstallSnapshot ends with `len` and the snapshot's bytes.
 impl Msg {
     fn term(&self) -> u64 {
         match *self {
@@ -660,11 +730,13 @@ impl Msg {
             | Msg::RequestVote { term, .. }
             | Msg::Vote { term, .. }
             | Msg::Append { term, .. }
+            | Msg::InstallSnapshot { term, .. }
             | Msg::AppendAck { term, .. } => term,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        let mut tail: &[u8] = &[];
         let (tag, fields, entries): (u8, Vec<u64>, &[Entry]) = match self {
             Msg::RequestVote {
                 term,
@@ -696,6 +768,17 @@ impl Msg {
                 last_log_term,
             } => (4, vec![*term, *last_log_index, *last_log_term], &[]),
             Msg::PreVoteAck { term, granted } => (5, vec![*term, u64::from(*granted)], &[]),
+            Msg::InstallSnapshot {
+                term,
+                index,
+                snap_term,
+                round,
+                data,
+            } => {
+                tail = data;
+                let len = data.len() as u64;
+                (6, vec![*term, *index, *snap_term, *round, len], &[])
+            }
         };
         let mut out = vec![tag];
         for f in fields {
@@ -706,6 +789,7 @@ impl Msg {
             out.extend_from_slice(&(e.data.len() as u64).to_le_bytes());
             out.extend_from_slice(&e.data);
         }
+        out.extend_from_slice(tail);
         out
     }
 
@@ -758,6 +842,17 @@ impl Msg {
                 term: r.word()?,
                 granted: r.bool()?,
             },
+            6 => {
+                let (term, index, snap_term, round) = (r.word()?, r.word()?, r.word()?, r.word()?);
+                let len = usize::try_from(r.word()?).ok()?;
+                Msg::InstallSnapshot {
+                    term,
+                    index,
+                    snap_term,
+                    round,
+                    data: r.take(len)?.to_vec(),
+                }
+            }
             _ => return None,
         };
         r.0.is_empty().then_some(msg)

@@ -126,6 +126,13 @@ fn messages_round_trip_and_reject_garbage() {
             index: 9,
             round: 3,
         },
+        Msg::InstallSnapshot {
+            term: 5,
+            index: 40,
+            snap_term: 4,
+            round: 2,
+            data: b"state".to_vec(),
+        },
     ] {
         assert_eq!(Msg::decode(&m.encode()), Some(m.clone()));
         let bytes = m.encode();

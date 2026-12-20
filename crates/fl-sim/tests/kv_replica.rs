@@ -116,3 +116,43 @@ fn restart_loads_the_snapshot_and_applies_the_rest() {
         assert_eq!(replicas[f].kv, replicas[l].kv, "call {calls}");
     }
 }
+
+/// A follower cut off while the leader writes and compacts its log comes
+/// back needing entries the leader no longer has. It gets the snapshot
+/// instead, loads it, and catches up with the entries after it.
+#[test]
+fn a_follower_behind_the_snapshot_catches_up_through_it() {
+    let put = |k: &str, v: &str| Op::Put(k.into(), v.into());
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    let mut replicas: Vec<Replica> = (0..3).map(|_| Replica::default()).collect();
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    c.isolate(f as u32);
+    for seq in 1..=10 {
+        let data = cmd(1, seq, put(&format!("k{}", seq % 3), &seq.to_string()));
+        c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+    }
+    c.run(100);
+    replicas[l].apply(&c.nodes[l]).unwrap();
+    let (index, data) = (replicas[l].applied(), replicas[l].kv.snapshot());
+    c.nodes[l]
+        .take_snapshot(&mut c.envs[l], index, data)
+        .unwrap();
+    c.nodes[l]
+        .propose(&mut c.envs[l], cmd(1, 11, put("y", "11")))
+        .unwrap();
+    c.run(50);
+    assert_eq!(c.nodes[f].log().last_index(), 1, "only the first no-op");
+
+    c.cut.clear();
+    c.run(100);
+    assert_eq!(c.leader(), l);
+    assert_eq!(c.nodes[f].snapshot().index, index, "installed");
+    assert_eq!(c.nodes[f].log().base(), index, "log replaced");
+    replicas[l].apply(&c.nodes[l]).unwrap();
+    replicas[f].apply(&c.nodes[f]).unwrap();
+    assert_eq!(replicas[f].applied(), c.nodes[l].commit_index());
+    assert_eq!(replicas[f].kv, replicas[l].kv);
+    assert_eq!(replicas[f].kv.get(b"y"), Some(&b"11"[..]));
+}
