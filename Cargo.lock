@@ -49,6 +49,11 @@ dependencies = [
 [[package]]
 name = "fl-server"
 version = "0.1.0"
+dependencies = [
+ "fl-env",
+ "fl-storage",
+ "rand_chacha",
+]
 
 [[package]]
 name = "fl-sim"

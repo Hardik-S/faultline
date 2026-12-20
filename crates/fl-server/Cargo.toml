@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fl-env.workspace = true
+rand_chacha.workspace = true
+
+[dev-dependencies]
+fl-storage.workspace = true

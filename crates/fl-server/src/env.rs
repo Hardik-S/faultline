@@ -1,0 +1,157 @@
+//! `Env` on the real machine: files in a directory, the OS monotonic clock,
+//! and an outbox the node loop drains onto TCP.
+
+use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::SeedableRng;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// One file per name under `dir`, kept open.
+pub struct FileDisk {
+    dir: PathBuf,
+    files: HashMap<String, File>,
+}
+
+impl FileDisk {
+    pub fn new(dir: impl Into<PathBuf>) -> io::Result<FileDisk> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(FileDisk {
+            dir,
+            files: HashMap::new(),
+        })
+    }
+
+    fn file(&mut self, name: &str) -> io::Result<&mut File> {
+        if !self.files.contains_key(name) {
+            let f = OpenOptions::new()
+                // Not `append(true)`: on Windows an append-only handle
+                // can't be truncated.
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(self.dir.join(name))?;
+            self.files.insert(name.into(), f);
+        }
+        Ok(self.files.get_mut(name).expect("inserted above"))
+    }
+}
+
+impl Disk for FileDisk {
+    fn append(&mut self, file: &str, data: &[u8]) -> io::Result<()> {
+        let f = self.file(file)?;
+        f.seek(SeekFrom::End(0))?;
+        f.write_all(data)
+    }
+
+    /// `sync_data`: the bytes and the length, not the timestamps.
+    fn sync(&mut self, file: &str) -> io::Result<()> {
+        self.file(file)?.sync_data()
+    }
+
+    fn read(&self, file: &str) -> io::Result<Vec<u8>> {
+        match fs::read(self.dir.join(file)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            r => r,
+        }
+    }
+
+    /// Appends go on at the new end: each one seeks there first.
+    fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
+        self.file(file)?.set_len(len)
+    }
+}
+
+pub struct OsEnv {
+    start: Instant,
+    rng: ChaCha8Rng,
+    pub disk: FileDisk,
+    pub outbox: Vec<(NodeId, Vec<u8>)>,
+}
+
+impl OsEnv {
+    /// The rng drives election timeouts. Seeding it from the wall clock and
+    /// the node's id keeps two nodes started together from drawing the same
+    /// timeouts and splitting every vote. In the simulator a seed replays a
+    /// run; here nothing needs replaying.
+    pub fn new(id: NodeId, disk: FileDisk) -> OsEnv {
+        let clock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        OsEnv {
+            start: Instant::now(),
+            rng: ChaCha8Rng::seed_from_u64(clock ^ u64::from(id).rotate_left(32)),
+            disk,
+            outbox: Vec::new(),
+        }
+    }
+}
+
+impl Env for OsEnv {
+    fn now(&self) -> Nanos {
+        self.start.elapsed().as_nanos() as Nanos
+    }
+    fn rng(&mut self) -> &mut dyn RngCore {
+        &mut self.rng
+    }
+    fn disk(&mut self) -> &mut dyn Disk {
+        &mut self.disk
+    }
+    fn send(&mut self, to: NodeId, msg: Vec<u8>) {
+        self.outbox.push((to, msg));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("faultline-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fl_storage::wal::Wal;
+
+    #[test]
+    fn file_disk_keeps_the_disk_contract() {
+        let dir = temp_dir("disk");
+        let mut d = FileDisk::new(&dir).unwrap();
+        assert!(d.read("f").unwrap().is_empty(), "missing reads as empty");
+        d.append("f", b"hello ").unwrap();
+        assert_eq!(d.read("f").unwrap(), b"hello ", "unsynced bytes are read");
+        d.append("f", b"world").unwrap();
+        d.sync("f").unwrap();
+        d.truncate("f", 5).unwrap();
+        d.append("f", b"!").unwrap();
+        assert_eq!(d.read("f").unwrap(), b"hello!", "append after truncate");
+        d.sync("f").unwrap();
+        drop(d);
+        assert_eq!(FileDisk::new(&dir).unwrap().read("f").unwrap(), b"hello!");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The storage layers only see `Disk`, so the WAL on real files must
+    /// replay what it wrote after a reopen, as it does on `SimDisk`.
+    #[test]
+    fn a_wal_on_real_files_replays_after_reopen() {
+        let dir = temp_dir("wal");
+        let mut d = FileDisk::new(&dir).unwrap();
+        let (mut wal, records) = Wal::open(&mut d, "log").unwrap();
+        assert!(records.is_empty());
+        wal.append(&mut d, b"a").unwrap();
+        wal.append(&mut d, b"bc").unwrap();
+        wal.sync(&mut d).unwrap();
+        drop(d);
+        let mut d = FileDisk::new(&dir).unwrap();
+        let (_, records) = Wal::open(&mut d, "log").unwrap();
+        assert_eq!(records, [b"a".to_vec(), b"bc".to_vec()]);
+        drop(d);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
