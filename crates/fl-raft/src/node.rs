@@ -623,9 +623,14 @@ impl Node {
                 } else {
                     p.next = (index + 1).max(p.matched + 1);
                 }
-                let behind = p.next <= self.log.last_index();
+                // `next` already runs ahead of what is in flight (see
+                // `send_append`), so only entries never sent, or a failed
+                // check, call for another append. Resending on every ack
+                // while behind made each ack of a pipelined append trigger
+                // a fresh, overlapping one: a storm that grew with load.
+                let unsent = p.next <= self.log.last_index();
                 self.advance_commit();
-                if behind || !success {
+                if unsent || !success {
                     self.send_append(env, from);
                 }
             }
@@ -685,8 +690,13 @@ impl Node {
         }
     }
 
-    fn send_append(&self, env: &mut dyn Env, to: NodeId) {
-        let Some(p) = self.progress.get(&to) else {
+    /// Sends `to` the entries from its `next` on, and moves `next` past
+    /// them: the next append carries only what follows (pipelining, as in
+    /// etcd's replicate state). If one is lost, the follower fails the
+    /// consistency check on a later append or heartbeat, and its ack moves
+    /// `next` back.
+    fn send_append(&mut self, env: &mut dyn Env, to: NodeId) {
+        let Some(&p) = self.progress.get(&to) else {
             return;
         };
         let prev_index = p.next - 1;
@@ -703,13 +713,17 @@ impl Node {
             send(env, to, &msg);
             return;
         }
+        let entries = self.log.entries_from(p.next, self.cfg.max_batch).to_vec();
+        if let Some(p) = self.progress.get_mut(&to) {
+            p.next += entries.len() as u64;
+        }
         let msg = Msg::Append {
             term: self.term(),
             prev_index,
             prev_term: self.log.term_at(prev_index).expect("next <= last + 1"),
             commit: self.commit,
             round: self.round,
-            entries: self.log.entries_from(p.next, self.cfg.max_batch).to_vec(),
+            entries,
         };
         send(env, to, &msg);
     }

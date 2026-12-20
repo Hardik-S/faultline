@@ -20,6 +20,8 @@ pub struct Cluster {
     /// How far each node's clock moves per real millisecond: `MS` keeps it
     /// in step, `MS / 4` makes it run at a quarter speed.
     pub clock_step: Vec<u64>,
+    /// Messages delivered so far.
+    pub delivered: u64,
 }
 
 impl Cluster {
@@ -63,6 +65,7 @@ impl Cluster {
             nodes,
             cut: BTreeSet::new(),
             clock_step: vec![MS; n as usize],
+            delivered: 0,
         }
     }
 
@@ -97,6 +100,7 @@ impl Cluster {
                         continue;
                     }
                     let env = &mut self.envs[to as usize];
+                    self.delivered += 1;
                     self.nodes[to as usize].step(env, from, &m).unwrap();
                     mail.extend(env.outbox.drain(..).map(|(t, m)| (to, t, m)));
                 }

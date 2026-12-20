@@ -120,3 +120,24 @@ fn old_term_entry_on_a_majority_waits_for_the_noop() {
     }
     assert_eq!(node.commit_index(), 3);
 }
+
+/// Twenty proposals in flight at once cost about one append and one ack
+/// per follower each. Before appends were pipelined, every ack that found
+/// the follower still behind triggered a fresh append from its stale
+/// `next`, overlapping the ones in flight; the messages per entry grew
+/// with the load (93 per client op in fl-bench with 8 clients).
+#[test]
+fn appends_in_flight_do_not_multiply() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let before = c.delivered;
+    for i in 0..20u8 {
+        c.nodes[l].propose(&mut c.envs[l], vec![i]).unwrap();
+    }
+    c.run(1);
+    let per_entry = (c.delivered - before) as f64 / 20.0;
+    // 2 followers x (append + ack) = 4, plus one heartbeat round at most.
+    assert!(per_entry <= 4.5, "{per_entry} messages per entry");
+    assert_eq!(c.nodes[l].commit_index(), c.nodes[l].log().last_index());
+}
