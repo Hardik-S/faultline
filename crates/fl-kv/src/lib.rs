@@ -119,14 +119,7 @@ impl Kv {
         for (client, (seq, reply)) in &self.sessions {
             out.extend_from_slice(&client.to_le_bytes());
             out.extend_from_slice(&seq.to_le_bytes());
-            match reply {
-                Reply::Value(v) => {
-                    out.push(0);
-                    put_opt(&mut out, v);
-                }
-                Reply::Done => out.push(1),
-                Reply::Cas(matched) => out.extend_from_slice(&[2, u8::from(*matched)]),
-            }
+            reply.put(&mut out);
         }
         out
     }
@@ -155,19 +148,52 @@ impl Kv {
         for _ in 0..r.u32()? {
             let client = r.u64()?;
             let seq = r.u64()?;
-            let reply = match r.take(1)?[0] {
-                0 => Reply::Value(r.opt()?),
-                1 => Reply::Done,
-                2 => match r.take(1)?[0] {
-                    0 => Reply::Cas(false),
-                    1 => Reply::Cas(true),
-                    _ => return None,
-                },
-                _ => return None,
-            };
+            let reply = Reply::read(&mut r)?;
             kv.sessions.insert(client, (seq, reply));
         }
         r.0.is_empty().then_some(kv)
+    }
+}
+
+// A reply as `0` + optional value, `1`, or `2` + `0 | 1`: the same bytes
+// inside a snapshot's session table and, on their own, on the wire to a
+// client (fl-server).
+impl Reply {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
+
+    /// `None` for anything that isn't exactly one well-formed reply.
+    pub fn decode(buf: &[u8]) -> Option<Reply> {
+        let mut r = Reader(buf);
+        let reply = Reply::read(&mut r)?;
+        r.0.is_empty().then_some(reply)
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        match self {
+            Reply::Value(v) => {
+                out.push(0);
+                put_opt(out, v);
+            }
+            Reply::Done => out.push(1),
+            Reply::Cas(matched) => out.extend_from_slice(&[2, u8::from(*matched)]),
+        }
+    }
+
+    fn read(r: &mut Reader) -> Option<Reply> {
+        Some(match r.take(1)?[0] {
+            0 => Reply::Value(r.opt()?),
+            1 => Reply::Done,
+            2 => match r.take(1)?[0] {
+                0 => Reply::Cas(false),
+                1 => Reply::Cas(true),
+                _ => return None,
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -425,6 +451,27 @@ mod tests {
         longer.push(0);
         assert_eq!(Kv::restore(&longer), None);
         assert_eq!(Kv::restore(&[]), None);
+    }
+
+    #[test]
+    fn replies_round_trip_and_reject_garbage() {
+        for reply in [
+            Reply::Value(None),
+            Reply::Value(Some(vec![])),
+            Reply::Value(Some("v".into())),
+            Reply::Done,
+            Reply::Cas(false),
+            Reply::Cas(true),
+        ] {
+            let bytes = reply.encode();
+            assert_eq!(Reply::decode(&bytes), Some(reply.clone()));
+            assert_eq!(Reply::decode(&bytes[..bytes.len() - 1]), None);
+            let mut longer = bytes.clone();
+            longer.push(0);
+            assert_eq!(Reply::decode(&longer), None);
+        }
+        assert_eq!(Reply::decode(&[2, 2]), None, "cas is 0 or 1");
+        assert_eq!(Reply::decode(&[3]), None, "unknown tag");
     }
 
     #[test]
