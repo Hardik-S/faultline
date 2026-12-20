@@ -171,10 +171,9 @@ pub struct Applied {
 }
 
 /// A node's state machine: applies its committed entries in log order,
-/// each exactly once. A restarted node starts a fresh `Replica` and
-/// re-applies its log from index 1 as it relearns the commit index.
-// ponytail: no snapshots yet, so a restart replays the whole log. D5's
-// snapshots will let it start from the snapshot's index instead.
+/// each exactly once. A restarted node starts a fresh `Replica`, which
+/// loads the node's snapshot and applies the log after it as the node
+/// relearns the commit index.
 #[derive(Default)]
 pub struct Replica {
     pub kv: Kv,
@@ -186,8 +185,20 @@ impl Replica {
         self.applied
     }
 
-    /// Applies everything `node` has committed since the last call.
+    /// Applies everything `node` has committed since the last call. If the
+    /// node's snapshot is ahead (a restart, or one sent by the leader), the
+    /// state is replaced by it first: those entries are gone from the log.
     pub fn apply(&mut self, node: &Node) -> io::Result<Vec<Applied>> {
+        let snap = node.snapshot();
+        if snap.index > self.applied {
+            self.kv = Kv::restore(&snap.data).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("snapshot at {} is not a KV state", snap.index),
+                )
+            })?;
+            self.applied = snap.index;
+        }
         let mut out = Vec::new();
         while self.applied < node.commit_index() {
             let index = self.applied + 1;

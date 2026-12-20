@@ -8,6 +8,7 @@
 //! depends on them.
 
 use crate::log::{Entry, Log};
+use crate::snapshot::{Snapshot, Snapshots};
 use crate::stable::{HardState, Stable};
 use fl_env::{Env, Nanos, NodeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,9 +93,10 @@ pub struct Node {
     cfg: Config,
     stable: Stable,
     log: Log,
+    snapshots: Snapshots,
     role: Role,
-    /// Highest index known committed. Volatile: a restarted node relearns it
-    /// from the leader.
+    /// Highest index known committed. Volatile: a restarted node starts from
+    /// its snapshot's index and relearns the rest from the leader.
     commit: u64,
     /// Votes (or pre-votes) received, while a (pre-)candidate.
     votes: BTreeSet<NodeId>,
@@ -123,17 +125,35 @@ pub struct Node {
 }
 
 impl Node {
-    /// Starts (or restarts after a crash) as a follower, with the term, vote
-    /// and log it had synced.
+    /// Starts (or restarts after a crash) as a follower, with the term, vote,
+    /// snapshot and log it had synced.
     pub fn open(cfg: Config, env: &mut dyn Env) -> io::Result<Node> {
         let stable = Stable::open(env.disk())?;
-        let log = Log::open(env.disk())?;
+        let snapshots = Snapshots::open(env.disk())?;
+        let mut log = Log::open(env.disk())?;
+        let snap = snapshots.latest();
+        // A snapshot is saved before the log is compacted behind it, so the
+        // log never starts past the snapshot. If it starts before, a crash
+        // came between the two: finish the compaction.
+        if log.base() > snap.index {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "raft log starts after {}, past the snapshot at {}",
+                    log.base(),
+                    snap.index
+                ),
+            ));
+        }
+        log.compact(env.disk(), snap.index, snap.term)?;
+        let commit = snap.index;
         let mut node = Node {
             cfg,
             stable,
             log,
+            snapshots,
             role: Role::Follower,
-            commit: 0,
+            commit,
             votes: BTreeSet::new(),
             progress: BTreeMap::new(),
             deadline: 0,
@@ -164,6 +184,38 @@ impl Node {
 
     pub fn commit_index(&self) -> u64 {
         self.commit
+    }
+
+    /// The latest snapshot: a state machine whose applied index is below its
+    /// `index` must load it, as the log no longer holds those entries.
+    pub fn snapshot(&self) -> &Snapshot {
+        self.snapshots.latest()
+    }
+
+    /// Saves `data`, the state machine as of `index`, as the latest snapshot
+    /// and compacts the log behind it. `index` must be committed (only
+    /// committed entries are applied). One at or below the latest snapshot
+    /// is ignored.
+    pub fn take_snapshot(
+        &mut self,
+        env: &mut dyn Env,
+        index: u64,
+        data: Vec<u8>,
+    ) -> io::Result<()> {
+        assert!(
+            index <= self.commit,
+            "snapshot at {index} is past the commit index"
+        );
+        if index <= self.snapshots.latest().index {
+            return Ok(());
+        }
+        let term = self
+            .log
+            .term_at(index)
+            .expect("base <= snapshot < index <= commit <= last");
+        self.snapshots
+            .save(env.disk(), Snapshot { index, term, data })?;
+        self.log.compact(env.disk(), index, term)
     }
 
     pub fn deadline(&self) -> Nanos {
@@ -445,7 +497,10 @@ impl Node {
                 self.leader_seen_at = Some(env.now());
                 self.reset_election_timer(env);
                 // Consistency check: we must hold the leader's entry at `prev`.
-                let ack = if self.log.term_at(prev_index) == Some(prev_term) {
+                // Below our base, we did: it is committed, in our snapshot.
+                let holds =
+                    prev_index < self.log.base() || self.log.term_at(prev_index) == Some(prev_term);
+                let ack = if holds {
                     self.log.append(env.disk(), prev_index, &entries)?;
                     let last_new = prev_index + entries.len() as u64;
                     // Only as far as we know our log matches the leader's.
