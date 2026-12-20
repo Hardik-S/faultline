@@ -71,6 +71,11 @@ impl Handle {
         self.leader.load(Ordering::Relaxed)
     }
 
+    /// Blocks until the node fails (it runs until stopped otherwise).
+    pub fn wait(self) -> io::Result<()> {
+        self.main.join().expect("node thread panicked")
+    }
+
     /// Stops the node as a crash would, minus the disk: it stops answering,
     /// its listener closes, and its connections drop. What it synced stays.
     pub fn stop(self) -> io::Result<()> {
