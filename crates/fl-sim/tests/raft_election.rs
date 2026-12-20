@@ -25,6 +25,16 @@ fn raft_safety_holds() {
     }
 }
 
+/// Snapshots are on in the campaign, and followers that fell behind do
+/// catch up through InstallSnapshot, not only through AppendEntries.
+#[test]
+fn campaign_installs_snapshots() {
+    let installs: u64 = (0..30)
+        .map(|seed| run_raft(seed, 3, Faults::default()).unwrap().installs)
+        .sum();
+    assert!(installs > 0);
+}
+
 /// The checks have teeth: when a crash can roll back what a node synced,
 /// seeds catch both a forgotten vote (two leaders in one term) and a
 /// forgotten log entry (a leader missing a committed entry).

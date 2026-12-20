@@ -11,6 +11,10 @@
 //! `fl_kv::Replica` on every node. Gets skip the log: the leader confirms
 //! them with ReadIndex and answers from its replica (D5). At the end, what
 //! the clients saw is checked for linearizability with `fl_check` (D8).
+//!
+//! Every node snapshots its replica each few dozen applied entries and
+//! compacts its log (D5), so a node that was down or cut off for long
+//! catches up through InstallSnapshot.
 
 use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
@@ -93,6 +97,9 @@ struct Slot {
     restart_at: Nanos,
     /// Committed entries of this node already compared with `committed`.
     checked: u64,
+    /// The node's snapshot index as of the last event, to count the
+    /// snapshots it was sent (InstallSnapshot) apart from its own.
+    snap_index: u64,
     replica: Replica,
     /// ReadIndex reads started on this node: read id -> (client, its
     /// request's index in the history).
@@ -135,6 +142,15 @@ pub struct Faults {
     pub stale_reads: bool,
 }
 
+/// What a passing run reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    /// A hash of the event trace: equal for the same seed (D3).
+    pub trace: u64,
+    /// Snapshots installed from a leader, over all nodes.
+    pub installs: u64,
+}
+
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
     Config {
         id,
@@ -159,9 +175,12 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// events the partition changes: it heals, or one link is cut one way, or one
 /// node is cut off both ways, or the cluster splits in two.
 ///
-/// Returns a hash of the event trace, or the first violation. If a disk
-/// rotted, the violation says where: the likely cause.
-pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<u64, String> {
+/// Each node snapshots its replica every 5 to 40 applied entries (drawn per
+/// seed) and compacts its log behind it.
+///
+/// Returns the trace hash and how often InstallSnapshot ran, or the first
+/// violation. If a disk rotted, the violation says where: the likely cause.
+pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<Run, String> {
     let mut rotted = None;
     run(seed, n, faults, &mut rotted).map_err(|e| match rotted {
         Some((node, file, at)) => format!("{e}\n  (node {node}'s {file} rotted at byte {at})"),
@@ -175,11 +194,13 @@ fn run(
     n: u32,
     faults: Faults,
     rotted: &mut Option<(NodeId, String, usize)>,
-) -> Result<u64, String> {
+) -> Result<Run, String> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // Small batches split a new leader's inherited entries from its no-op,
     // the only way an old-term entry gets acked on its own (Figure 8).
     let max_batch = rng.random_range(1..=64);
+    let snap_every = rng.random_range(5..=40);
+    let mut installs = 0;
     let mut net = Net::new(NetFaults {
         drop: 0.05,
         duplicate: 0.05,
@@ -202,6 +223,7 @@ fn run(
             node: None,
             restart_at: 0,
             checked: 0,
+            snap_index: 0,
             replica: Replica::default(),
             reads: BTreeMap::new(),
             ready: Vec::new(),
@@ -381,9 +403,12 @@ fn run(
                         Ok(())
                     }
                     r => r.map(|node| {
+                        // The commit index restarts at the snapshot's.
+                        slot.checked = node.commit_index();
+                        slot.snap_index = node.snapshot().index;
                         slot.node = Some(node);
-                        slot.checked = 0; // the commit index restarts at 0
-                        slot.replica = Replica::default(); // and replays the log
+                        // It loads the snapshot and replays the log after it.
+                        slot.replica = Replica::default();
                         slot.reads.clear(); // reads in flight died with it
                         slot.ready.clear();
                     }),
@@ -424,9 +449,10 @@ fn run(
                     // Only terms before this one count (Figure 3). A vote
                     // delayed in the network can still elect a leader of an
                     // older term after a newer term has committed entries.
+                    // Entries up to the log's base are in its snapshot.
                     let log = node.log();
                     if let Some((&i, (_, t))) = committed.iter().find(|&(&i, (e, t))| {
-                        *t < term && log.entries_from(i, 1).first() != Some(e)
+                        *t < term && i > log.base() && log.entries_from(i, 1).first() != Some(e)
                     }) {
                         return Err(fail(
                             now,
@@ -439,7 +465,15 @@ fn run(
             }
         }
         if let Some(node) = slot.node.as_mut() {
-            for i in slot.checked + 1..=node.commit_index() {
+            if node.snapshot().index > slot.snap_index {
+                installs += 1; // our own snapshots update snap_index below
+                slot.snap_index = node.snapshot().index;
+            }
+            // An installed snapshot skips the entries it covers: they are
+            // checked through the state they produced, which the clients'
+            // linearizability check sees.
+            let from = slot.checked.max(node.log().base());
+            for i in from + 1..=node.commit_index() {
                 let e = &node.log().entries_from(i, 1)[0];
                 let (first, _) = committed
                     .entry(i)
@@ -469,6 +503,20 @@ fn run(
                     client.waiting = None;
                     client.at = now + rng.random_range(0..50 * MS);
                 }
+            }
+
+            let applied = slot.replica.applied();
+            if applied >= slot.snap_index + snap_every {
+                let mut env = NodeEnv {
+                    now: slot.clock.local(now),
+                    rng: &mut rng,
+                    disk: &mut slot.disk,
+                    outbox: Vec::new(),
+                };
+                node.take_snapshot(&mut env, applied, slot.replica.kv.snapshot())
+                    .map_err(|e| fail(now, format!("node {id}: {e}")))?;
+                slot.snap_index = applied;
+                ("snapshot", now, id, applied).hash(&mut trace);
             }
 
             // Answer confirmed reads once the replica has caught up to them.
@@ -552,6 +600,9 @@ fn run(
         return Err(fail(now, "nothing was ever committed".into()));
     }
     fl_check::check(&history).map_err(|v| fail(now, v.to_string()))?;
-    (leaders.len(), committed.len(), history.len()).hash(&mut trace);
-    Ok(trace.finish())
+    (leaders.len(), committed.len(), history.len(), installs).hash(&mut trace);
+    Ok(Run {
+        trace: trace.finish(),
+        installs,
+    })
 }
