@@ -66,6 +66,10 @@ pub struct Handle {
 }
 
 impl Handle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
     /// Whether the node leads right now (as of its last loop turn).
     pub fn is_leader(&self) -> bool {
         self.leader.load(Ordering::Relaxed)

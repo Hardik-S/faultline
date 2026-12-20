@@ -54,6 +54,7 @@ dependencies = [
  "fl-kv",
  "fl-raft",
  "fl-storage",
+ "rand",
  "rand_chacha",
 ]
 
