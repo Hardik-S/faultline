@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 fl-env.workspace = true
+fl-raft.workspace = true
+fl-kv.workspace = true
 rand_chacha.workspace = true
 
 [dev-dependencies]

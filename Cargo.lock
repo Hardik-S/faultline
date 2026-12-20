@@ -51,6 +51,8 @@ name = "fl-server"
 version = "0.1.0"
 dependencies = [
  "fl-env",
+ "fl-kv",
+ "fl-raft",
  "fl-storage",
  "rand_chacha",
 ]
