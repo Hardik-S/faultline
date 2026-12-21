@@ -1,0 +1,51 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+The first release: everything DECISIONS.md D1–D9 asks for, on a
+deterministic simulator that breaks it on purpose.
+
+**Storage (`fl-storage`):** WAL with CRC32C framing and sync markers, so a
+torn tail is truncated and bit rot in synced data is an error. Memtable,
+SSTables with checksummed blocks, a sparse index and a bloom filter, a
+MANIFEST that makes a table live only once its record is synced, and
+size-tiered compaction that commits as one MANIFEST record.
+
+**Raft (`fl-raft`):** election and replication per Figure 2, with PreVote,
+CheckQuorum, commit only through an entry of the leader's own term,
+ReadIndex reads, and snapshots with log compaction and InstallSnapshot.
+`Disk` has no rename, so the log, the snapshot and the term-and-vote
+state each switch between two files crash-safely, and none grows without
+bound.
+
+**KV (`fl-kv`):** get, put, delete and cas with a `(client, seq)` session
+table, carried in snapshots, so a retry is applied once.
+
+**Checks (`fl-check`, `fl-sim`):** election safety, state machine safety
+and leader completeness after every event; linearizability of the client
+history (Wing & Gong with Lowe's memo, per key); and liveness: once the
+faults stop, every pending request is answered within 5 s. Every check
+has a planted fault it must catch. A failing seed is shrunk to the
+fewest faults that still fail it and printed with a replay flag.
+
+**Faults simulated:** message drops, duplicates, heavy-tailed delays and
+reordering; one-way and split partitions; crashes with torn writes; power
+loss at any single disk call; bit rot at rest; per-node clock drift;
+GC-like pauses whose messages queue for the resume; lossy client links.
+
+**Real mode (`fl-server`):** a 3-node cluster over TCP on localhost:
+2,426 ops/s at 50/50 reads/writes (p99 24 ms) and 3,151 ops/s at 95/5
+(p99 18 ms) on an i7-1355U. See docs/bench.md.
+
+**Known gaps** (each a `ponytail:` comment in the code):
+- requests that reach a node arrive at once; only answers are delayed;
+- shrinking keeps a prefix of the faults rather than searching subsets;
+- the WAL takes two fsyncs per sync;
+- InstallSnapshot sends the whole state in one message, resent each
+  heartbeat until acked;
+- the session table keeps one entry per client forever;
+- SSTables are read whole into memory, since `Disk` only reads whole
+  files.
+
+Membership changes, multi-key transactions and cluster-wide range scans
+are out of scope (D1).
