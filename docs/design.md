@@ -270,14 +270,20 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   open it, and it stays down, as an operator would take it out.
 - **Clocks:** each node runs from a random offset at 0.8x to 1.25x real
   speed, so timeouts differ by up to 1.56x between nodes. On 0.5% of
-  events a node pauses for up to 500 ms, like a stop-the-world GC.
+  events a node pauses for up to 500 ms, like a stop-the-world GC. What
+  arrives during a pause is queued and handled in one burst on resume,
+  much of it stale.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
   with a 300 ms timeout and retries elsewhere.
 
-Two honest gaps, both marked `ponytail:` in `fl-sim/src/raft.rs`: client
-links don't suffer network faults (a lost reply looks like a slow one,
-so this hides less than it seems), and a paused node loses the messages
-sent to it meanwhile instead of finding them queued on resume.
+Client links share the network's faults: requests and answers are lost at
+its drop rate, and answers arrive after one of its delays. A lost answer
+to a write that committed is the case D6's session table exists for, and
+lost answers made it common: sessionless snapshots went from failing 16
+of 2,000 seeds to 150. One honest gap, marked `ponytail:` in
+`fl-sim/src/raft.rs`: a request that gets through reaches the node at
+once, because a late request would look like one invoked earlier, which
+the history can't record.
 
 ### Shrinking a failing seed (D7)
 
@@ -355,10 +361,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
 | `--lying-fsync` | forgotten votes and log entries | 300 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 297 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 201 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 16 / 2,000 |
-| `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 299 / 300 |
+| `--stale-reads` | reads without ReadIndex | 280 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 230 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 150 / 2,000 |
+| `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
 Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
