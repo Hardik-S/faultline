@@ -138,3 +138,23 @@ fn cuts_are_one_way_and_heal() {
     got.sort();
     assert_eq!(got, [0, 2, 3, 4]);
 }
+
+/// A held message arrives again at the time given, in the order held,
+/// after messages already due then, and never before the network's clock.
+#[test]
+fn held_messages_arrive_in_order_at_resume() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    let mut net = Net::new(NetFaults::default());
+    net.send(&mut rng, 0, msg(0));
+    let (t, first) = net.deliver().unwrap();
+    net.hold(5_000_000, first);
+    net.hold(5_000_000, msg(1));
+    net.hold(0, msg(2)); // in the past: due at once
+    net.send(&mut rng, t, msg(3));
+    let order: Vec<(u64, u32)> = std::iter::from_fn(|| net.deliver())
+        .map(|(at, m)| (at, u32::from_le_bytes(m.payload.try_into().unwrap())))
+        .collect();
+    assert_eq!(order[0], (t, 2));
+    assert_eq!(order[1].1, 3);
+    assert_eq!(&order[2..], &[(5_000_000, 0), (5_000_000, 1)]);
+}

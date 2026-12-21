@@ -98,6 +98,15 @@ impl Net {
         self.cut.clear();
     }
 
+    /// Puts a message that arrived back in flight, to arrive again at `at`
+    /// with no faults applied: a paused receiver's inbox. Held messages
+    /// come out in the order they were held, after anything already due
+    /// at `at`.
+    pub fn hold(&mut self, at: Nanos, msg: Message) {
+        self.queue.insert((at.max(self.now), self.sent), msg);
+        self.sent += 1;
+    }
+
     /// Removes the next message to arrive and returns it with its arrival time,
     /// which is never earlier than the previous one's.
     pub fn deliver(&mut self) -> Option<(Nanos, Message)> {
