@@ -277,8 +277,31 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
 Two honest gaps, both marked `ponytail:` in `fl-sim/src/raft.rs`: client
 links don't suffer network faults (a lost reply looks like a slow one,
 so this hides less than it seems), and a paused node loses the messages
-sent to it meanwhile instead of finding them queued on resume. D7's
-minimised failing trace is not built yet.
+sent to it meanwhile instead of finding them queued on resume.
+
+### Shrinking a failing seed (D7)
+
+Every crash, rot, pause and partition change goes on a log as one line
+(`t=812ms crash node 2, back at t=1310ms`), and a run can take a budget
+of at most K faults. Once the budget is spent the decision to inject is
+still drawn and only the fault is skipped, so a limited run is the full
+run exactly up to the first fault it skips. `shrink` tries budgets 0, 1,
+2, ... and keeps the first that still fails. Linear rather than
+bisection, because failing isn't monotone in the budget: one more fault
+can heal the partition that caused the failure.
+
+`fl-sim` shrinks the first three failing seeds and prints what is left:
+
+```
+seed 1 shrunk to 1 fault(s); replay with --seeds 1..2 --max-faults 1:
+  t=10ms pause node 2 for 190ms
+  then: seed 1 t=25000ms: not live: client 0's Get([97]) ...
+```
+
+The shrinker keeps a prefix of the faults only. Dropping faults from the
+middle too (delta debugging) could cut further, but a skipped fault
+changes every later random draw, so the runs it would try are no longer
+the original one.
 
 ## 6. What is checked (D8)
 
