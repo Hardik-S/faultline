@@ -122,7 +122,9 @@ struct Slot {
 /// until some node answers it. Its link to the cluster loses requests and
 /// replies at the network's drop rate (and stops when the network heals).
 // ponytail: "not the leader" answers and requests that get through reach
-// their side at once; only answers carry a delay.
+// their side at once; only answers carry a delay. A late request would
+// look like one invoked earlier, which the history can't record: the
+// client's invoke time is when it sent it.
 struct Client {
     id: u64,
     seq: u64,
@@ -172,8 +174,9 @@ pub struct Run {
 
 /// Sends a node's answer to the request `e` back over the client's link:
 /// lost at the network's drop rate, so the client times out and retries
-/// (and the session table answers the retry), or delivered. Returns
-/// whether it got through.
+/// (and the session table answers the retry), or delivered after one of
+/// the network's delays, which is when the client sees it complete.
+/// Returns whether it got through.
 fn answer(
     client: &mut Client,
     e: &mut Event,
@@ -185,10 +188,11 @@ fn answer(
     if rng.random_bool(net.faults.drop) {
         return false;
     }
-    e.complete = Some(now);
+    let at = now + net.delay(rng);
+    e.complete = Some(at);
     e.result = Some(reply);
     client.waiting = None;
-    client.at = now + rng.random_range(0..50 * MS);
+    client.at = at + rng.random_range(0..50 * MS);
     true
 }
 

@@ -158,3 +158,19 @@ fn held_messages_arrive_in_order_at_resume() {
     assert_eq!(order[1].1, 3);
     assert_eq!(&order[2..], &[(5_000_000, 0), (5_000_000, 1)]);
 }
+
+/// The delay a client's answer gets is drawn like a message's: within the
+/// profile's bounds, and as often short as the tail is long.
+#[test]
+fn delays_alone_stay_within_bounds() {
+    let mut rng = ChaCha8Rng::seed_from_u64(4);
+    let net = Net::new(lossy());
+    let (min, max) = (net.faults.min_delay, net.faults.max_delay);
+    let d: Vec<u64> = (0..10_000).map(|_| net.delay(&mut rng)).collect();
+    assert!(d.iter().all(|&d| (min..=max).contains(&d)));
+    let short = d.iter().filter(|&&d| d <= 2 * min).count();
+    assert!(
+        (4_000..6_000).contains(&short),
+        "{short} within 2x the minimum"
+    );
+}

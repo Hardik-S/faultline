@@ -126,7 +126,7 @@ impl Net {
 
     /// Doubles `min_delay` on each heads (capped at `max_delay`), then picks uniformly
     /// within that band. Integer only, so a seed gives the same delays on every platform.
-    fn delay(&self, rng: &mut impl Rng) -> Nanos {
+    pub fn delay(&self, rng: &mut impl Rng) -> Nanos {
         let (min, max) = (self.faults.min_delay, self.faults.max_delay);
         let mut lo = min;
         while lo < max && rng.random_bool(0.5) {
