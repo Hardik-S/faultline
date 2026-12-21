@@ -708,7 +708,12 @@ fn run(
                             .collect();
                         ids.join(",")
                     };
-                    format!("split into {{{}}} and {{{}}}", group(false), group(true))
+                    let (l, r) = (group(false), group(true));
+                    if l.is_empty() || r.is_empty() {
+                        "heal the network".into() // everyone on one side
+                    } else {
+                        format!("split into {{{l}}} and {{{r}}}")
+                    }
                 }
                 _ => "heal the network".into(),
             };

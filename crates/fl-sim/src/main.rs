@@ -1,8 +1,17 @@
 //! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES [--retry-new-seq]
-//! [--stale-reads] [--snapshot-without-sessions] [--no-client-timeout]]`:
+//! [--stale-reads] [--snapshot-without-sessions] [--no-client-timeout]
+//! [--max-faults K]]`:
 //! runs each seed of the storage crash campaign, or with `--raft` the Raft
 //! and KV campaign on a cluster of that many nodes, prints the failing
 //! seeds, and exits 1 if any failed.
+//!
+//! In the Raft campaign the first few failing seeds are also shrunk to the
+//! fewest faults that still fail (D7), and printed with those faults and
+//! the flag that replays them. `--max-faults K` runs every seed with at
+//! most K faults.
+
+/// Shrinking reruns a seed once per fault, so only this many are shrunk.
+const SHRINK: usize = 3;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,25 +35,40 @@ fn main() {
         snapshot_without_sessions: has("--snapshot-without-sessions"),
         no_client_timeout: has("--no-client-timeout"),
     };
+    let max_faults: Option<usize> =
+        flag("--max-faults").map(|k| k.parse().expect("--max-faults takes a count"));
 
     let raft: Option<u32> = flag("--raft").map(|n| n.parse().expect("--raft takes a node count"));
 
     let (mut installs, mut settled) = (0, 0);
-    let failed: Vec<String> = (a..b)
+    let failed: Vec<(u64, String)> = (a..b)
         .filter_map(|s| match raft {
-            Some(n) => match fl_sim::raft::run_raft(s, n, faults) {
+            Some(n) => match fl_sim::raft::run_raft_limited(s, n, faults, max_faults) {
                 Ok(run) => {
                     installs += run.installs;
                     settled += run.settled;
                     None
                 }
-                Err(e) => Some(e),
+                Err(f) => Some((s, f.error)),
             },
-            None => fl_sim::run_storage(s, lying).err(),
+            None => fl_sim::run_storage(s, lying).err().map(|e| (s, e)),
         })
         .collect();
-    for f in &failed {
+    for (_, f) in &failed {
         println!("{f}");
+    }
+    if let (Some(n), None) = (raft, max_faults) {
+        for &(seed, _) in failed.iter().take(SHRINK) {
+            let (k, f) = fl_sim::raft::shrink(seed, n, faults).expect("the seed failed above");
+            println!(
+                "\nseed {seed} shrunk to {k} fault(s); replay with --seeds {seed}..{} --max-faults {k}:",
+                seed + 1
+            );
+            for line in &f.faults {
+                println!("  {line}");
+            }
+            println!("  then: {}", f.error);
+        }
     }
     print!("{} seeds, {} failed", b.saturating_sub(a), failed.len());
     if raft.is_some() {
