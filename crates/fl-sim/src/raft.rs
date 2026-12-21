@@ -239,6 +239,26 @@ pub fn run_raft_limited(
     })
 }
 
+/// A failing seed cut down to the fewest faults that still make it fail:
+/// the budget, and the failure under it. `None` if the seed passes.
+///
+/// Budgets are tried in order from 0, not by bisection: failing needn't be
+/// monotone in the budget (one more fault can heal the partition that
+/// caused the failure), so only the first failing budget is surely the
+/// smallest. That is at most one run per fault of the full run.
+// ponytail: keeps a prefix of the faults. Dropping faults from the middle
+// too (delta debugging) could shrink further, but a skipped fault changes
+// every later random draw, so the runs it tries are no longer the original.
+pub fn shrink(seed: u64, n: u32, faults: Faults) -> Option<(usize, Failure)> {
+    let full = run_raft_limited(seed, n, faults, None).err()?;
+    let found = (0..full.faults.len()).find_map(|k| {
+        run_raft_limited(seed, n, faults, Some(k))
+            .err()
+            .map(|f| (k, f))
+    });
+    Some(found.unwrap_or((full.faults.len(), full)))
+}
+
 /// `log`: each fault injected, as text. `rotted`: the one node whose disk
 /// rotted, if any, and where.
 fn run(
