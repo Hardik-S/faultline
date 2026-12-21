@@ -112,6 +112,22 @@ fn requests_pending_when_faults_stop_are_answered() {
     assert!(settled > 0);
 }
 
+/// And the liveness check has teeth: a client that never gives up on the
+/// node it asked hangs once that node crashes or stops leading, and the
+/// run fails as not live, though everything answered is linearizable.
+#[test]
+fn clients_that_never_time_out_are_not_live() {
+    let faults = Faults {
+        no_client_timeout: true,
+        ..Faults::default()
+    };
+    let failed = (0..20)
+        .filter_map(|seed| run_raft(seed, 3, faults).err())
+        .filter(|e| e.contains("not live"))
+        .count();
+    assert!(failed > 0);
+}
+
 #[test]
 fn messages_round_trip_and_reject_garbage() {
     for m in [

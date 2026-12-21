@@ -153,6 +153,11 @@ pub struct Faults {
     /// loads one forgets which requests it applied, and a retry arriving
     /// after that is applied again (what `Kv::snapshot` documents).
     pub snapshot_without_sessions: bool,
+    /// A client never times out: it waits for the node it asked, however
+    /// long, so a request sent to a node that then crashes, pauses past its
+    /// leadership, or loses an election is never answered (what the
+    /// liveness check catches).
+    pub no_client_timeout: bool,
 }
 
 /// What a passing run reports.
@@ -392,11 +397,11 @@ fn run(
             };
             // Not the leader (or down): the client hears so at once and
             // tries another node soon; otherwise it waits for the answer.
-            client.at = now
-                + match &r {
-                    Ok(true) => CLIENT_TIMEOUT,
-                    _ => 10 * MS,
-                };
+            client.at = match &r {
+                Ok(true) if faults.no_client_timeout => Nanos::MAX,
+                Ok(true) => now + CLIENT_TIMEOUT,
+                _ => now + 10 * MS,
+            };
             ("client", now, client.id, to).hash(&mut trace);
             (to, r.map(|_| ()), env.outbox)
         } else if msg.is_some() {
