@@ -204,20 +204,52 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 /// Returns the trace hash and how often InstallSnapshot ran, or the first
 /// violation. If a disk rotted, the violation says where: the likely cause.
 pub fn run_raft(seed: u64, n: u32, faults: Faults) -> Result<Run, String> {
+    run_raft_limited(seed, n, faults, None).map_err(|f| f.error)
+}
+
+/// A failed run: the violation, and every fault injected before it, in
+/// order, one line each (`t=812ms crash node 2, back at t=1310ms`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub error: String,
+    pub faults: Vec<String>,
+}
+
+/// `run_raft`, injecting at most `max_faults` crashes, rots, pauses and
+/// partition changes. The decision to inject is still drawn after the
+/// budget runs out, so the run is the unlimited one exactly up to the
+/// first fault it skips. The network's own drops, duplicates and delays
+/// are not counted: they are the weather, not events.
+pub fn run_raft_limited(
+    seed: u64,
+    n: u32,
+    faults: Faults,
+    max_faults: Option<usize>,
+) -> Result<Run, Failure> {
     let mut rotted = None;
-    run(seed, n, faults, &mut rotted).map_err(|e| match rotted {
-        Some((node, file, at)) => format!("{e}\n  (node {node}'s {file} rotted at byte {at})"),
-        None => e,
+    let mut log = Vec::new();
+    run(seed, n, faults, max_faults, &mut log, &mut rotted).map_err(|e| Failure {
+        error: match rotted {
+            Some((node, file, at)) => {
+                format!("{e}\n  (node {node}'s {file} rotted at byte {at})")
+            }
+            None => e,
+        },
+        faults: log,
     })
 }
 
-/// `rotted`: the one node whose disk rotted, if any, and where.
+/// `log`: each fault injected, as text. `rotted`: the one node whose disk
+/// rotted, if any, and where.
 fn run(
     seed: u64,
     n: u32,
     faults: Faults,
+    max_faults: Option<usize>,
+    log: &mut Vec<String>,
     rotted: &mut Option<(NodeId, String, usize)>,
 ) -> Result<Run, String> {
+    let room = |log: &Vec<String>| max_faults.is_none_or(|m| log.len() < m);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // Small batches split a new leader's inherited entries from its no-op,
     // the only way an old-term entry gets acked on its own (Figure 8).
@@ -586,37 +618,52 @@ fn run(
         }
 
         // Crash a random node now and then; it restarts from its disk later.
-        if !healed && rng.random_bool(0.01) {
+        if !healed && rng.random_bool(0.01) && room(log) {
             let v = rng.random_range(0..n);
             let victim = &mut slots[v as usize];
             if victim.node.take().is_some() {
                 victim.disk.crash(&mut rng);
                 victim.restart_at = now + rng.random_range(MS..1_000 * MS);
                 ("crash", now).hash(&mut trace);
-                if rotted.is_none() && rng.random_bool(0.2) {
+                let back = victim.restart_at / MS;
+                log.push(format!(
+                    "t={}ms crash node {v}, back at t={back}ms",
+                    now / MS
+                ));
+                if rotted.is_none() && rng.random_bool(0.2) && room(log) {
                     *rotted = victim.disk.rot(&mut rng).map(|(file, at)| (v, file, at));
                     ("rot", now, &*rotted).hash(&mut trace);
+                    if let Some((_, file, at)) = rotted {
+                        log.push(format!(
+                            "t={}ms one bit of node {v}'s {file} rots at byte {at}",
+                            now / MS
+                        ));
+                    }
                 }
             }
         }
 
         // Pause a random node now and then, as a long GC would. Its clock
         // keeps running, so on resume its timers see the time jump.
-        if !healed && rng.random_bool(0.005) {
+        if !healed && rng.random_bool(0.005) && room(log) {
             let v = rng.random_range(0..n) as usize;
-            slots[v].paused_until = now + rng.random_range(MS..500 * MS);
+            let d = rng.random_range(MS..500 * MS);
+            slots[v].paused_until = now + d;
             ("pause", now, v).hash(&mut trace);
+            log.push(format!("t={}ms pause node {v} for {}ms", now / MS, d / MS));
         }
 
-        if !healed && rng.random_bool(0.005) {
+        if !healed && rng.random_bool(0.005) && room(log) {
             net.heal();
             let kind = rng.random_range(0..4);
-            match kind {
-                0 => {} // stay healed
+            let what = match kind {
                 1 => {
                     let (a, b) = (rng.random_range(0..n), rng.random_range(0..n));
                     if a != b {
                         net.cut(a, b);
+                        format!("cut the link {a} -> {b}")
+                    } else {
+                        "heal the network".into()
                     }
                 }
                 2 => {
@@ -625,17 +672,28 @@ fn run(
                         net.cut(a, b);
                         net.cut(b, a);
                     }
+                    format!("cut node {a} off")
                 }
-                _ => {
+                3 => {
                     let side: Vec<bool> = (0..n).map(|_| rng.random_bool(0.5)).collect();
                     for a in 0..n {
                         for b in (0..n).filter(|&b| side[a as usize] != side[b as usize]) {
                             net.cut(a, b);
                         }
                     }
+                    let group = |s: bool| {
+                        let ids: Vec<String> = (0..n)
+                            .filter(|&i| side[i as usize] == s)
+                            .map(|i| i.to_string())
+                            .collect();
+                        ids.join(",")
+                    };
+                    format!("split into {{{}}} and {{{}}}", group(false), group(true))
                 }
-            }
+                _ => "heal the network".into(),
+            };
             ("partition", now, kind).hash(&mut trace);
+            log.push(format!("t={}ms {what}", now / MS));
         }
     }
     if leaders.is_empty() {
