@@ -459,12 +459,14 @@ fn run(
         } else if msg.is_some() {
             let (_, m) = net.deliver().expect("next_at said a message is in flight");
             let slot = &mut slots[m.to as usize];
-            // ponytail: a paused node loses what arrives meanwhile, where a
-            // real one would find it queued on resume. The network already
-            // drops and delays, so this adds loss but no new orderings; a
-            // per-node inbox would add the burst of stale messages on resume.
-            let Some(node) = slot.node.as_mut().filter(|_| now >= slot.paused_until) else {
-                continue; // sent to a crashed or paused node: lost
+            // A paused node finds what arrived meanwhile queued when it
+            // resumes, all at once and possibly stale, as a real one would.
+            if slot.node.is_some() && now < slot.paused_until {
+                net.hold(slot.paused_until, m);
+                continue;
+            }
+            let Some(node) = slot.node.as_mut() else {
+                continue; // sent to a crashed node: lost
             };
             let mut env = NodeEnv {
                 now: slot.clock.local(now),
