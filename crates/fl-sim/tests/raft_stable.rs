@@ -1,5 +1,5 @@
 use fl_env::Disk;
-use fl_raft::stable::{FILE, HardState, Stable};
+use fl_raft::stable::{FILE, FILES, HardState, LIMIT, Stable};
 use fl_sim::SimDisk;
 use rand::SeedableRng;
 
@@ -63,4 +63,24 @@ fn well_framed_second_vote_is_an_error() {
         log.append(&mut disk, &r).unwrap();
     }
     assert!(Stable::open(&mut disk).is_err());
+}
+
+/// A long-lived node changes term thousands of times; the state stays a
+/// few KiB on disk and survives a crash.
+#[test]
+fn stays_small_over_many_terms() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(9);
+    let mut disk = SimDisk::default();
+    let mut s = Stable::open(&mut disk).unwrap();
+    for term in 1..=10_000 {
+        s.set(&mut disk, hs(term, None)).unwrap();
+        s.set(&mut disk, hs(term, Some(1))).unwrap();
+    }
+    let bytes: usize = FILES.iter().map(|f| disk.read(f).unwrap().len()).sum();
+    assert!(bytes as u64 <= LIMIT + 37, "{bytes} bytes");
+    disk.crash(&mut rng);
+    assert_eq!(
+        Stable::open(&mut disk).unwrap().state(),
+        hs(10_000, Some(1))
+    );
 }

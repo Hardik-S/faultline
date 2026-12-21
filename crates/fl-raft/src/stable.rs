@@ -8,18 +8,18 @@
 //!
 //! Stored as an append-only log in WAL framing; the last intact record is the
 //! state. Overwriting in place isn't crash-safe with this `Disk`: a crash
-//! between the truncate and the append would forget both fields.
+//! between the truncate and the append would forget both fields. Past
+//! `LIMIT` the log switches to its other file (`latest`), so it stays small.
 //! Record: `term: u64 LE | has_vote: u8 | voted_for: u32 LE`.
 
-// ponytail: grows 21 bytes per term or vote change and is never rotated. A
-// rotation (write a new file, then point at it) is worth it only once runs
-// last long enough for this file to matter.
-
+use crate::latest::Latest;
 use fl_env::{Disk, NodeId};
-use fl_storage::wal::Wal;
 use std::io;
 
 pub const FILE: &str = "raft-state";
+pub const FILES: [&str; 2] = [FILE, "raft-state.1"];
+/// About 110 records of 37 bytes (record, frame and sync marker) per file.
+pub const LIMIT: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardState {
@@ -37,13 +37,13 @@ impl HardState {
 }
 
 pub struct Stable {
-    log: Wal,
+    log: Latest,
     state: HardState,
 }
 
 impl Stable {
     pub fn open(disk: &mut dyn Disk) -> io::Result<Stable> {
-        let (log, records) = Wal::open(disk, FILE)?;
+        let (log, records) = Latest::open(disk, FILES, LIMIT)?;
         let mut state = HardState::default();
         for r in records {
             let next = decode(&r)
@@ -78,8 +78,7 @@ impl Stable {
         let mut record = next.term.to_le_bytes().to_vec();
         record.push(u8::from(next.voted_for.is_some()));
         record.extend_from_slice(&next.voted_for.unwrap_or(0).to_le_bytes());
-        self.log.append(disk, &record)?;
-        self.log.sync(disk)?;
+        self.log.put(disk, &record)?;
         self.state = next;
         Ok(())
     }
