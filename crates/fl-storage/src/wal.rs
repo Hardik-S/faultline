@@ -81,6 +81,11 @@ impl Wal {
         ))
     }
 
+    /// Bytes in the file, synced or not, sync markers included.
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+
     /// Buffers one record. It isn't durable until `sync`.
     pub fn append(&mut self, disk: &mut dyn Disk, payload: &[u8]) -> io::Result<()> {
         let len = u32::try_from(payload.len())
