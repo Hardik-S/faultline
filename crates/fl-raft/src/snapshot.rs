@@ -5,18 +5,17 @@
 //! Stored like `stable`: an append-only file in WAL framing where the last
 //! intact record is the snapshot. A crash while a new one is written leaves
 //! the old one in force, and the WAL reports rot in a synced snapshot
-//! instead of falling back to an older one silently.
+//! instead of falling back to an older one silently. Each save switches to
+//! the other file first (`latest` with limit 0), so the disk holds the
+//! latest snapshot and at most the one before it, never the whole history.
 //! Record: `index: u64 LE | term: u64 LE | data`.
 
-// ponytail: every snapshot is appended whole and the file is never
-// rewritten, so it grows by one state per snapshot. Rewriting it needs the
-// same crash-safe file switch the log compaction will add (#14).
-
+use crate::latest::Latest;
 use fl_env::Disk;
-use fl_storage::wal::Wal;
 use std::io;
 
 pub const FILE: &str = "raft-snapshot";
+pub const FILES: [&str; 2] = [FILE, "raft-snapshot.1"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -28,13 +27,13 @@ pub struct Snapshot {
 }
 
 pub struct Snapshots {
-    wal: Wal,
+    file: Latest,
     latest: Snapshot,
 }
 
 impl Snapshots {
     pub fn open(disk: &mut dyn Disk) -> io::Result<Snapshots> {
-        let (wal, records) = Wal::open(disk, FILE)?;
+        let (file, records) = Latest::open(disk, FILES, 0)?;
         let mut latest = Snapshot::default();
         for r in records {
             latest = decode(&r)
@@ -46,7 +45,7 @@ impl Snapshots {
                     )
                 })?;
         }
-        Ok(Snapshots { wal, latest })
+        Ok(Snapshots { file, latest })
     }
 
     pub fn latest(&self) -> &Snapshot {
@@ -68,8 +67,7 @@ impl Snapshots {
         let mut record = snap.index.to_le_bytes().to_vec();
         record.extend_from_slice(&snap.term.to_le_bytes());
         record.extend_from_slice(&snap.data);
-        self.wal.append(disk, &record)?;
-        self.wal.sync(disk)?;
+        self.file.put(disk, &record)?;
         self.latest = snap;
         Ok(())
     }

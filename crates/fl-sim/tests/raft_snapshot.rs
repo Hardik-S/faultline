@@ -1,5 +1,5 @@
 use fl_env::Disk;
-use fl_raft::snapshot::{FILE, Snapshot, Snapshots};
+use fl_raft::snapshot::{FILES, Snapshot, Snapshots};
 use fl_sim::SimDisk;
 use rand::SeedableRng;
 
@@ -30,7 +30,9 @@ fn latest_snapshot_survives_reopen() {
 fn power_loss_during_a_save_keeps_one_whole_snapshot() {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(5);
     let (old, new) = (snap(10, 2, "old state"), snap(25, 3, "new state"));
-    for calls in 0..5 {
+    // A save that switches files is 12 disk calls; 14 includes saves that
+    // finish.
+    for calls in 0..14 {
         for _ in 0..20 {
             let mut disk = SimDisk::default();
             let mut s = Snapshots::open(&mut disk).unwrap();
@@ -54,12 +56,33 @@ fn rot_in_the_latest_snapshot_is_an_error() {
     let mut disk = SimDisk::default();
     let mut s = Snapshots::open(&mut disk).unwrap();
     s.save(&mut disk, snap(10, 2, "old state")).unwrap();
-    let at = disk.read(FILE).unwrap().len() + 8 + 16; // inside the new data
     s.save(&mut disk, snap(25, 3, "new state")).unwrap();
-    let mut bytes = disk.read(FILE).unwrap();
+    let file = *FILES
+        .iter()
+        .find(|f| !disk.read(f).unwrap().is_empty())
+        .expect("the live file");
+    let mut bytes = disk.read(file).unwrap();
+    let at = bytes.len() - 16 - 2; // inside the new data, before its marker
     bytes[at] ^= 4;
-    disk.truncate(FILE, 0).unwrap();
-    disk.append(FILE, &bytes).unwrap();
-    disk.sync(FILE).unwrap();
+    disk.truncate(file, 0).unwrap();
+    disk.append(file, &bytes).unwrap();
+    disk.sync(file).unwrap();
     assert!(Snapshots::open(&mut disk).is_err());
+}
+
+/// A node snapshots every few dozen entries for as long as it runs; only
+/// the latest snapshot and the one before it stay on disk.
+#[test]
+fn only_the_last_two_snapshots_stay_on_disk() {
+    let mut disk = SimDisk::default();
+    let mut s = Snapshots::open(&mut disk).unwrap();
+    let data = "x".repeat(1000);
+    for i in 1..=100 {
+        s.save(&mut disk, snap(i * 10, i, &data)).unwrap();
+    }
+    let bytes: usize = FILES.iter().map(|f| disk.read(f).unwrap().len()).sum();
+    // Two records of 1,016 bytes, each with its 8-byte frame and a sync marker.
+    assert_eq!(bytes, 2 * (1016 + 8 + 16));
+    let s = Snapshots::open(&mut disk).unwrap();
+    assert_eq!(*s.latest(), snap(1000, 100, &data));
 }
