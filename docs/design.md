@@ -213,13 +213,20 @@ enough to matter.
 - **What a snapshot holds:** the KV data *and* the session table
   (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
   forgets which requests it applied, and a retry arriving later is
-  applied twice. With `--snapshot-without-sessions` that happens on 16 of
-  2,000 seeds at 3 nodes and 51 at 5. It's rare because a retry must
-  land on a node that loaded such a snapshot covering the retry's first
-  attempt, but it is exactly the bug D6 exists to prevent.
-- **Durability:** the latest snapshot is a record in its own WAL-framed
-  file. The last intact record wins, so a crash mid-save keeps the old
-  one. It is saved *before* the log is compacted behind it. A node that
+  applied twice. With `--snapshot-without-sessions` that happens on 150
+  of 2,000 seeds at 3 nodes and 128 at 5. A retry must land on a node
+  that loaded such a snapshot covering the retry's first attempt; lost
+  answers on client links make that common (it was 16 and 51 before
+  client links lost anything), and it is exactly the bug D6 exists to
+  prevent.
+- **Durability:** the latest snapshot is the last intact record of a
+  WAL-framed file, so a crash mid-save keeps the old one. Each save first
+  switches to a second file (`fl_raft::latest`): it copies the current
+  snapshot there, syncs, and empties the old file, then appends the new
+  one. During a switch both files end with the same record, so a crash
+  anywhere leaves one value, and the disk never holds more than two
+  snapshots. Term and vote use the same store, switching past 4 KiB. The
+  snapshot is saved *before* the log is compacted behind it. A node that
   opens to find its log starting before its snapshot finishes the
   compaction, and one whose log starts after its snapshot is corrupt.
 - **Compaction without rename:** the log alternates between two files.
