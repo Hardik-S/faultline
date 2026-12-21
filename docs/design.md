@@ -277,9 +277,8 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
 Two honest gaps, both marked `ponytail:` in `fl-sim/src/raft.rs`: client
 links don't suffer network faults (a lost reply looks like a slow one,
 so this hides less than it seems), and a paused node loses the messages
-sent to it meanwhile instead of finding them queued on resume. D8's
-liveness check (every pending operation finishes once faults heal) and
-D7's minimised failing trace are not built yet.
+sent to it meanwhile instead of finding them queued on resume. D7's
+minimised failing trace is not built yet.
 
 ## 6. What is checked (D8)
 
@@ -295,6 +294,20 @@ properties (Figure 3):
 
 It also checks progress: someone is elected and something commits. At the
 end, the clients' history goes to `fl-check`.
+
+### Liveness
+
+Safety alone passes a cluster that stops answering: an unanswered request
+is pending, and the checker accepts a pending operation as one that may
+never have happened. So after the 20 s fault phase the faults stop. The
+network heals and stops dropping and duplicating, nothing more crashes or
+pauses, and clients send nothing new. Every request still pending must be
+answered within 5 s, or the run fails as "not live". 5 s covers the
+slowest recovery the faults allow: a crashed node is back within 1 s, a
+pause ends within 0.5 s, and then an election takes a few timeouts and a
+client retries every 0.3 s. A rotted node stays down, and the majority
+left must still answer. Over 2,000 seeds at 3 nodes, 5,640 requests were
+in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker
 
@@ -322,6 +335,7 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | `--stale-reads` | reads without ReadIndex | 297 / 300 |
 | `--retry-new-seq` | retries the session table can't see | 201 / 300 |
 | `--snapshot-without-sessions` | snapshots that forget sessions | 16 / 2,000 |
+| `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 299 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
 Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
