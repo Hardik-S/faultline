@@ -28,12 +28,13 @@ fn main() {
 
     let raft: Option<u32> = flag("--raft").map(|n| n.parse().expect("--raft takes a node count"));
 
-    let mut installs = 0;
+    let (mut installs, mut settled) = (0, 0);
     let failed: Vec<String> = (a..b)
         .filter_map(|s| match raft {
             Some(n) => match fl_sim::raft::run_raft(s, n, faults) {
                 Ok(run) => {
                     installs += run.installs;
+                    settled += run.settled;
                     None
                 }
                 Err(e) => Some(e),
@@ -46,7 +47,9 @@ fn main() {
     }
     print!("{} seeds, {} failed", b.saturating_sub(a), failed.len());
     if raft.is_some() {
-        print!(", {installs} snapshots installed");
+        print!(
+            ", {installs} snapshots installed, {settled} requests answered after the faults stopped"
+        );
     }
     println!();
     std::process::exit(if failed.is_empty() { 0 } else { 1 });

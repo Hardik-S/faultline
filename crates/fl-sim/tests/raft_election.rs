@@ -102,6 +102,16 @@ fn snapshots_without_sessions_are_not_linearizable() {
     assert!(failed > 0);
 }
 
+/// The liveness check (D8) isn't vacuous: runs end with requests in
+/// flight, and those get answered once the faults stop.
+#[test]
+fn requests_pending_when_faults_stop_are_answered() {
+    let settled: u64 = (0..40)
+        .map(|seed| run_raft(seed, 3, Faults::default()).unwrap().settled)
+        .sum();
+    assert!(settled > 0);
+}
+
 #[test]
 fn messages_round_trip_and_reject_garbage() {
     for m in [

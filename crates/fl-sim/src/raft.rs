@@ -7,6 +7,11 @@
 //!
 //! and for progress: someone is elected and something commits.
 //!
+//! Liveness (D8): after `RUN` the faults stop. The network heals and stops
+//! dropping and duplicating, nothing crashes or pauses, and clients send
+//! nothing new. Every request still pending must then be answered within
+//! `SETTLE`.
+//!
 //! The values proposed are KV commands from simulated clients, applied by a
 //! `fl_kv::Replica` on every node. Gets skip the log: the leader confirms
 //! them with ReadIndex and answers from its replica (D5). At the end, what
@@ -32,6 +37,10 @@ use std::io;
 const MS: Nanos = 1_000_000;
 /// Simulated time per run.
 const RUN: Nanos = 20_000 * MS;
+/// How long the healed cluster gets to answer every pending request. A
+/// crashed node is back within 1 s and a pause ends within 0.5 s, then an
+/// election takes a few timeouts and a client retries every 0.3 s.
+const SETTLE: Nanos = 5_000 * MS;
 const CLIENTS: u64 = 3;
 const KEYS: [&str; 3] = ["a", "b", "c"];
 /// How long a client waits for an answer before retrying on another node.
@@ -153,6 +162,8 @@ pub struct Run {
     pub trace: u64,
     /// Snapshots installed from a leader, over all nodes.
     pub installs: u64,
+    /// Requests still pending when the faults stopped, all answered since.
+    pub settled: u64,
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -181,6 +192,9 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 ///
 /// Each node snapshots its replica every 5 to 40 applied entries (drawn per
 /// seed) and compacts its log behind it.
+///
+/// Then the faults stop, and every request still pending must be answered
+/// within 5 simulated seconds.
 ///
 /// Returns the trace hash and how often InstallSnapshot ran, or the first
 /// violation. If a disk rotted, the violation says where: the likely cause.
@@ -253,7 +267,20 @@ fn run(
     // is the leader's and its term is the committing term.
     let mut committed: BTreeMap<u64, (Entry, u64)> = BTreeMap::new();
     let mut now = 0;
-    while now < RUN {
+    let mut healed = false;
+    let mut settled = 0;
+    while now < RUN + SETTLE {
+        if now >= RUN && !healed {
+            healed = true;
+            net.heal();
+            net.faults.drop = 0.0;
+            net.faults.duplicate = 0.0;
+            settled = clients.iter().filter(|c| c.waiting.is_some()).count() as u64;
+            ("heal", now).hash(&mut trace);
+        }
+        if healed && clients.iter().all(|c| c.waiting.is_none()) {
+            break; // every request answered: nothing left to wait for
+        }
         // Next event: a restart, a node's deadline, a client acting, or a
         // message arriving.
         let (at, due) = slots
@@ -289,6 +316,10 @@ fn run(
                         client.seq += 1;
                     }
                     index
+                }
+                None if healed => {
+                    client.at = Nanos::MAX; // sends nothing new
+                    continue;
                 }
                 None => {
                     client.seq += 1;
@@ -550,7 +581,7 @@ fn run(
         }
 
         // Crash a random node now and then; it restarts from its disk later.
-        if rng.random_bool(0.01) {
+        if !healed && rng.random_bool(0.01) {
             let v = rng.random_range(0..n);
             let victim = &mut slots[v as usize];
             if victim.node.take().is_some() {
@@ -566,13 +597,13 @@ fn run(
 
         // Pause a random node now and then, as a long GC would. Its clock
         // keeps running, so on resume its timers see the time jump.
-        if rng.random_bool(0.005) {
+        if !healed && rng.random_bool(0.005) {
             let v = rng.random_range(0..n) as usize;
             slots[v].paused_until = now + rng.random_range(MS..500 * MS);
             ("pause", now, v).hash(&mut trace);
         }
 
-        if rng.random_bool(0.005) {
+        if !healed && rng.random_bool(0.005) {
             net.heal();
             let kind = rng.random_range(0..4);
             match kind {
@@ -609,9 +640,25 @@ fn run(
         return Err(fail(now, "nothing was ever committed".into()));
     }
     fl_check::check(&history).map_err(|v| fail(now, v.to_string()))?;
+    if let Some(c) = clients.iter().find(|c| c.waiting.is_some()) {
+        let (index, to) = c.waiting.expect("found above");
+        let e = &history[index];
+        return Err(fail(
+            now,
+            format!(
+                "not live: client {}'s {:?} (sent at t={}ms, last to node {to}) is still \
+                 unanswered {}ms after the faults stopped",
+                c.id,
+                e.op,
+                e.invoke / MS,
+                SETTLE / MS
+            ),
+        ));
+    }
     (leaders.len(), committed.len(), history.len(), installs).hash(&mut trace);
     Ok(Run {
         trace: trace.finish(),
         installs,
+        settled,
     })
 }
