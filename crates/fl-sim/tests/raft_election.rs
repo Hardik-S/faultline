@@ -86,18 +86,18 @@ fn reads_without_read_index_are_not_linearizable() {
 
 /// And for snapshots: one that drops the session table makes a node that
 /// loads it forget which requests it applied, so a retry arriving after
-/// that is applied twice. Rarer than the faults above (16 of 2,000 seeds
-/// at 3 nodes: a retry has to land on a node that loaded such a snapshot
-/// covering its first attempt), so this scans a range known to hold some
-/// (743, 774 and 779). Which seeds fail moves whenever the simulator draws
-/// its random numbers differently, so the range moves with it.
+/// that is applied twice. A retry has to land on a node that loaded such
+/// a snapshot covering its first attempt, which lost replies make common:
+/// a write that committed but whose answer was lost is exactly what gets
+/// retried (142 of 2,000 seeds fail at 3 nodes; 16 when replies were never
+/// lost).
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
     let faults = Faults {
         snapshot_without_sessions: true,
         ..Faults::default()
     };
-    let failed = (740..790)
+    let failed = (0..50)
         .filter_map(|seed| run_raft(seed, 3, faults).err())
         .filter(|e| e.contains("is not linearizable"))
         .count();

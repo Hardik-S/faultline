@@ -119,11 +119,10 @@ struct Slot {
 }
 
 /// A simulated client: one request at a time, retried with the same `seq`
-/// until some node answers it.
-// ponytail: requests and replies go straight between client and node, with
-// no network faults. Only the cluster's own messages cross the lossy
-// network. A lost reply looks the same as a slow one (the client times out
-// and retries), so this hides less than it seems.
+/// until some node answers it. Its link to the cluster loses requests and
+/// replies at the network's drop rate (and stops when the network heals).
+// ponytail: "not the leader" answers and requests that get through reach
+// their side at once; only answers carry a delay.
 struct Client {
     id: u64,
     seq: u64,
@@ -169,6 +168,28 @@ pub struct Run {
     pub installs: u64,
     /// Requests still pending when the faults stopped, all answered since.
     pub settled: u64,
+}
+
+/// Sends a node's answer to the request `e` back over the client's link:
+/// lost at the network's drop rate, so the client times out and retries
+/// (and the session table answers the retry), or delivered. Returns
+/// whether it got through.
+fn answer(
+    client: &mut Client,
+    e: &mut Event,
+    reply: Reply,
+    now: Nanos,
+    net: &Net,
+    rng: &mut ChaCha8Rng,
+) -> bool {
+    if rng.random_bool(net.faults.drop) {
+        return false;
+    }
+    e.complete = Some(now);
+    e.result = Some(reply);
+    client.waiting = None;
+    client.at = now + rng.random_range(0..50 * MS);
+    true
 }
 
 fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
@@ -413,6 +434,7 @@ fn run(
             };
             let to = rng.random_range(0..n);
             client.waiting = Some((index, to));
+            let lost = rng.random_bool(net.faults.drop);
             let slot = &mut slots[to as usize];
             let mut env = NodeEnv {
                 now: slot.clock.local(now),
@@ -426,14 +448,22 @@ fn run(
                 op: history[index].op.clone(),
             };
             let r = match slot.node.as_mut() {
+                // Lost on the way: the client times out.
+                _ if lost => Ok(true),
                 // Paused: the request sits unanswered and the client times out.
                 Some(_) if now < slot.paused_until => Ok(true),
                 Some(_) if faults.stale_reads && matches!(cmd.op, Op::Get(_)) => {
                     let value = slot.replica.kv.get(cmd.op.key());
-                    history[index].complete = Some(now);
-                    history[index].result = Some(Reply::Value(value.map(<[u8]>::to_vec)));
-                    client.waiting = None;
-                    Ok(false) // so the client's next request comes soon
+                    let reply = Reply::Value(value.map(<[u8]>::to_vec));
+                    // Waits only if the answer was lost.
+                    Ok(!answer(
+                        client,
+                        &mut history[index],
+                        reply,
+                        now,
+                        &net,
+                        env.rng,
+                    ))
                 }
                 // A get needs no log entry: ReadIndex confirms that this
                 // node still leads, and its replica answers.
@@ -449,11 +479,13 @@ fn run(
             };
             // Not the leader (or down): the client hears so at once and
             // tries another node soon; otherwise it waits for the answer.
-            client.at = match &r {
-                Ok(true) if faults.no_client_timeout => Nanos::MAX,
-                Ok(true) => now + CLIENT_TIMEOUT,
-                _ => now + 10 * MS,
-            };
+            if client.waiting.is_some() {
+                client.at = match &r {
+                    Ok(true) if faults.no_client_timeout => Nanos::MAX,
+                    Ok(true) => now + CLIENT_TIMEOUT,
+                    _ => now + 10 * MS,
+                };
+            }
             ("client", now, client.id, to).hash(&mut trace);
             (to, r.map(|_| ()), env.outbox)
         } else if msg.is_some() {
@@ -592,10 +624,7 @@ fn run(
                     && a.cmd.seq == client.seq
                     && to == id
                 {
-                    history[index].complete = Some(now);
-                    history[index].result = Some(reply);
-                    client.waiting = None;
-                    client.at = now + rng.random_range(0..50 * MS);
+                    answer(client, &mut history[index], reply, now, &net, &mut rng);
                 }
             }
 
@@ -629,10 +658,8 @@ fn run(
                     let client = &mut clients[c as usize];
                     if client.waiting == Some((h, id)) {
                         let value = slot.replica.kv.get(history[h].op.key());
-                        history[h].complete = Some(now);
-                        history[h].result = Some(Reply::Value(value.map(<[u8]>::to_vec)));
-                        client.waiting = None;
-                        client.at = now + rng.random_range(0..50 * MS);
+                        let reply = Reply::Value(value.map(<[u8]>::to_vec));
+                        answer(client, &mut history[h], reply, now, &net, &mut rng);
                     }
                 }
                 false
