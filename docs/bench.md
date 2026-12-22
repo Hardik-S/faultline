@@ -18,23 +18,31 @@ SN560 NVMe SSD, Windows 11 Home. A 100-byte write plus fsync takes about
 1 ms on this disk. It is a laptop, not a server: treat the numbers as
 relative.
 
-## Results (at a38ddb8)
+## Results (at c11f285)
 
-| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 |
-|---|---|---|---|---|---|---|
-| 50% | 1 | 237 | 4.6 ms | 12.0 ms | 1.2 ms | 6.8 ms |
-| 50% | 8 | 908 | 8.6 ms | 17.3 ms | 7.3 ms | 9.8 ms |
-| 50% | 32 | 2,426 | 12.7 ms | 24.4 ms | 10.8 ms | 14.1 ms |
-| 95% | 1 | 749 | 1.0 ms | 6.9 ms | 1.0 ms | 5.8 ms |
-| 95% | 8 | 2,282 | 3.1 ms | 9.0 ms | 3.0 ms | 6.9 ms |
-| 95% | 32 | 3,151 | 9.7 ms | 18.0 ms | 9.6 ms | 12.8 ms |
+| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 | ops/s at 0.1.0 | put p50 at 0.1.0 |
+|---|---|---|---|---|---|---|---|---|
+| 50% | 1 | 642 | 1.1 ms | 4.1 ms | 0.7 ms | 2.4 ms | 436 | 3.7 ms |
+| 50% | 8 | 1,588 | 4.8 ms | 10.4 ms | 4.4 ms | 5.3 ms | 1,073 | 8.2 ms |
+| 50% | 32 | 3,944 | 8.2 ms | 14.1 ms | 8.4 ms | 8.1 ms | 3,597 | 9.7 ms |
+| 95% | 1 | 1,373 | 0.6 ms | 3.5 ms | 0.6 ms | 2.6 ms | 1,230 | 4.1 ms |
+| 95% | 8 | 4,188 | 1.3 ms | 6.2 ms | 1.2 ms | 3.3 ms | 3,514 | 4.4 ms |
+| 95% | 32 | 6,604 | 4.7 ms | 8.8 ms | 4.6 ms | 5.5 ms | 5,720 | 7.0 ms |
+
+Each number is the median of five 2 s runs, the two versions taking turns
+so that a slow spell of the disk hits both. Compare within this table only:
+the laptop itself varies by day. When 0.1.0 was released the same code
+measured 237 ops/s with one client and 2,426 with 32 (50% reads, one 10 s
+run each), against 436 and 3,597 here.
 
 ## What bounds it
 
-- **A put** costs four fsyncs on its path: the leader's log append and a
-  follower's, and each WAL sync is two fsyncs (the records, then a sync
-  marker that tells bit rot from a torn tail; see BUGS.md #2). Add two
-  loopback round trips. Group commit (16b9676) lets every write queued in
+- **A put** waits for two fsyncs, one WAL sync: the records, then a sync
+  marker that tells bit rot from a torn tail (see BUGS.md #2). The leader's
+  and the followers' run at the same time, since the leader sends before it
+  syncs (Ongaro's thesis, §10.2.1). In 0.1.0 it synced first, so a put
+  waited for four, and with one client its p50 was half as long again.
+  Group commit (16b9676) lets every write queued in
   one loop turn share those fsyncs, which is why throughput keeps rising
   with clients while p50 grows slowly.
 - **A get** costs no fsync: one heartbeat round to a majority to confirm
@@ -42,10 +50,9 @@ relative.
   is about 1 ms. Under load, gets wait behind puts on the same
   single-threaded node loop.
 - **The node loop is one thread** by design (D2: the same state machine
-  the simulator drives). Every fsync blocks it. The obvious next step is
-  to sync the follower's log while the leader is already sending, as etcd
-  does, or to drop the second fsync per sync with a header block (the
-  `wal.rs` ponytail).
+  the simulator drives). Every fsync blocks it, so while a node syncs, the
+  gets and acks that arrive wait. The next step would be a log writer on
+  its own thread, as etcd's async storage writes do.
 
 ## Found by measuring: a replication storm
 

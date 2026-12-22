@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The leader sends new entries before it syncs them, so its fsync and the
+  followers' overlap (#24). With one client, a put's p50 went from 3.7 ms
+  to 2.4 ms.
+- The Raft campaign cuts a node's power in the middle of a call into it,
+  at any disk operation, and keeps what it had already sent.
+
 ## 0.1.0 (2026-12-22)
 
 The first release: everything DECISIONS.md D1–D9 asks for, on a
