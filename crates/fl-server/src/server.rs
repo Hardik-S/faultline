@@ -380,7 +380,7 @@ mod tests {
     fn clients_read_their_writes_across_a_leader_stop() {
         let mut nodes = cluster("kv", 3);
         let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
-        let mut c = crate::client::Client::new(1, addrs.clone());
+        let mut c = crate::client::Client::new(addrs.clone());
         for i in 0..20u32 {
             c.put(format!("k{i}").as_bytes(), &i.to_le_bytes()).unwrap();
         }
@@ -395,7 +395,7 @@ mod tests {
 
         let l = wait_for_one_leader(&nodes);
         nodes.remove(l).stop().unwrap();
-        let mut c2 = crate::client::Client::new(2, addrs);
+        let mut c2 = crate::client::Client::new(addrs);
         c2.put(b"after", b"stop").unwrap();
         assert_eq!(c2.get(b"k1").unwrap(), Some(b"one".to_vec()));
         for i in 2..20u32 {

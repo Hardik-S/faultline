@@ -32,7 +32,7 @@ fn main() {
     let addrs: Vec<SocketAddr> = nodes.iter().map(Handle::addr).collect();
 
     // One write through, so a leader is elected before the clock starts.
-    Client::new(u64::MAX, addrs.clone())
+    Client::new(addrs.clone())
         .put(b"warmup", b"")
         .expect("cluster never served a write");
 
@@ -43,7 +43,7 @@ fn main() {
             let addrs = addrs.clone();
             thread::spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(id);
-                let mut c = Client::new(id + 1, addrs);
+                let mut c = Client::new(addrs);
                 let (mut gets, mut puts) = (Vec::new(), Vec::new());
                 while Instant::now() < end {
                     let key = format!("key{}", rng.random_range(0..keys)).into_bytes();
