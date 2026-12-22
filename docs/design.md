@@ -294,14 +294,14 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
   with a 300 ms timeout and retries elsewhere.
 
-Client links share the network's faults: requests and answers are lost at
-its drop rate, and answers arrive after one of its delays. A lost answer
-to a write that committed is the case D6's session table exists for, and
-lost answers made it common: sessionless snapshots went from failing 16
-of 2,000 seeds to 150. One honest gap, marked `ponytail:` in
-`fl-sim/src/raft.rs`: a request that gets through reaches the node at
-once, because a late request would look like one invoked earlier, which
-the history can't record.
+Client links share the network's faults. Requests cross the same `Net` as
+the nodes' messages, so they are lost, late, duplicated, and queued for a
+paused node. Answers, "not the leader" included, are lost at the same rate
+and arrive after one of its delays. So a node may be handed a request twice,
+or long after the client got its answer elsewhere and moved on, and a lost
+answer to a write that committed makes the client retry it. These are the
+cases D6's session table exists for. Partitions cut nodes off from each
+other, not clients from nodes.
 
 ### Shrinking a failing seed (D7)
 
