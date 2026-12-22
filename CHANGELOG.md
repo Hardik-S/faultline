@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-22)
 
 The first release: everything DECISIONS.md D1–D9 asks for, on a
 deterministic simulator that breaks it on purpose.
