@@ -250,14 +250,32 @@ enough to matter.
 
 ## 4. Clients and sessions (D6)
 
-Every command carries `(client, seq)`. A client has one request in flight
-and retries it, under the same seq, on another node after a timeout. The
-session table keeps each client's last seq and reply. A retry of an
+A client opens a session through the log before its first write, and the
+index of that entry is the session's id: unique, and never used again.
+Every command then carries `(client, seq)`, the session and a number. A
+client has one request in flight and retries it, under the same seq, on
+another node after a timeout. The session table keeps each client's last
+seq and reply. A retry of an
 applied request gets the saved reply, and an older seq is a late
 duplicate that changes nothing. This is what makes retries safe when a
 leader dies after committing but before answering. The teeth:
 `--retry-new-seq` gives each retry a fresh seq, and 227 of 300 seeds then
 fail linearizability.
+
+**Expiry (D11).** A session unused for more log entries than its limit is
+dropped the next time any session is opened. That bounds the table, and
+since the log decides, every replica drops the same sessions at the same
+entry. A command from a session the store doesn't know is refused, never
+applied as if from a new client: it may be a late retry of a write that
+was applied while the session existed. A client told so knows that *this*
+attempt changed nothing. If it was the only attempt, fl-server's client
+sends the write again in a new session. If an earlier one went
+unanswered, the outcome is unknown and the caller gets an error.
+
+In the campaign clients come and go and limits are 5 to 40 entries, so
+sessions expire while retries are in flight: over 2,000 seeds at 3 nodes,
+2,716 requests were given up that way. The history keeps them as pending,
+free to have happened or not.
 
 Over TCP (`fl-server`) the same protocol runs as frames: a node that
 doesn't lead answers `NOT_LEADER` at once, writes are answered when
@@ -352,7 +370,7 @@ answered within 5 s, or the run fails as "not live". 5 s covers the
 slowest recovery the faults allow: a crashed node is back within 1 s, a
 pause ends within 0.5 s, and then an election takes a few timeouts and a
 client retries every 0.3 s. A rotted node stays down, and the majority
-left must still answer. Over 2,000 seeds at 3 nodes, 5,640 requests were
+left must still answer. Over 2,000 seeds at 3 nodes, 5,847 requests were
 in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker

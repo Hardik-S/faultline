@@ -27,8 +27,8 @@ cargo run --release -p fl-sim -- --seeds 0..20 --lying-fsync   # a disk that lie
 cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000       # Raft safety on a 5-node cluster
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..200 --lying-fsync   # forgotten votes and log entries: nearly every seed fails
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --retry-new-seq # retries the session table can't see: most seeds fail linearizability
-cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --stale-reads   # any node answers gets from its own state: every seed fails
-cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000 --snapshot-without-sessions # snapshots forget the session table: 128 seeds fail linearizability
+cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --stale-reads   # any node answers gets from its own state: about half the seeds fail
+cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000 --snapshot-without-sessions # snapshots forget the session table: most seeds fail linearizability
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --no-client-timeout # clients never give up on a node: nearly every seed fails liveness
 ```
 
