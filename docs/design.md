@@ -202,7 +202,7 @@ since until then its commit index may be behind what an earlier leader
 committed.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 166 of 300 seeds then fail linearizability.
+replica, and 195 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -221,7 +221,7 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 219 of 300 seeds at 3 nodes.
+  `--snapshot-without-sessions` fails on 224 of 300 seeds at 3 nodes.
 - **Durability:** the latest snapshot is the last intact record of a
   WAL-framed file, so a crash mid-save keeps the old one. Each save first
   switches to a second file (`fl_raft::latest`): it copies the current
@@ -241,12 +241,19 @@ enough to matter.
   compaction's 10 disk calls, for both files as the target, always
   leaves the old log or the new one.
 - **InstallSnapshot:** when a follower's `next - 1` is below the leader's
-  base, the leader sends its snapshot instead of entries. The follower
-  saves it and compacts behind it, keeping any suffix that matches at the
-  snapshot's index. Its `Replica` loads the new state on its next
+  base, the leader sends its snapshot instead of entries, in chunks
+  (Figure 13; 1 MiB in fl-server). Each ack names the offset the follower
+  has reached, which calls for the next chunk; a heartbeat sends the
+  current one again, in case it was lost. The follower keeps the chunks in
+  memory, so one that restarts midway starts over, as does a transfer
+  when the leader changes or takes a newer snapshot. After the last chunk
+  the follower saves the snapshot and compacts behind it, keeping any
+  suffix that matches at the snapshot's index. Its `Replica` loads the new state on its next
   `apply`, the same path a restart takes. In CI's campaigns every node
   snapshots every 5 to 40 entries, and followers install snapshots about
-  3,300 times per 2,000 seeds at 3 nodes and about 13,500 at 5.
+  5,400 times per 2,000 seeds at 3 nodes and about 14,100 at 5, in chunks
+  of 16 to 512 bytes. Without the follower's check that a chunk starts
+  where the last one ended, 110 of 300 seeds fail at 5 nodes.
 
 ## 4. Clients and sessions (D6)
 
@@ -259,7 +266,7 @@ seq and reply. A retry of an
 applied request gets the saved reply, and an older seq is a late
 duplicate that changes nothing. This is what makes retries safe when a
 leader dies after committing but before answering. The teeth:
-`--retry-new-seq` gives each retry a fresh seq, and 227 of 300 seeds then
+`--retry-new-seq` gives each retry a fresh seq, and 246 of 300 seeds then
 fail linearizability.
 
 **Expiry (D11).** A session unused for more log entries than its limit is
@@ -396,9 +403,9 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
 | `--lying-fsync` | forgotten votes and log entries | 299 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 166 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 227 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 219 / 300 |
+| `--stale-reads` | reads without ReadIndex | 195 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 246 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 224 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 

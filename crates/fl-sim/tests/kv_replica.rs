@@ -2,9 +2,10 @@
 
 mod common;
 
-use common::Cluster;
+use common::{Cluster, MS};
 use fl_env::Disk;
 use fl_kv::{Applied, Command, Op, Outcome, Replica, Reply, Request};
+use fl_raft::node::Msg;
 
 fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
     Request::Command(Command { client, seq, op }).encode()
@@ -171,6 +172,68 @@ fn a_follower_behind_the_snapshot_catches_up_through_it() {
     assert_eq!(replicas[f].applied(), c.nodes[l].commit_index());
     assert_eq!(replicas[f].kv, replicas[l].kv);
     assert_eq!(replicas[f].kv.get(b"y"), Some(&b"11"[..]));
+}
+
+/// A snapshot crosses in chunks, one per ack. The follower restarts after
+/// two of them, which loses what it had, and is sent it from the start. Then
+/// one chunk is lost, and the next heartbeat brings it again. A chunk that
+/// arrives twice changes nothing.
+#[test]
+fn a_snapshot_transfer_survives_a_restart_and_a_lost_chunk() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    let mut replica = Replica::default();
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    c.isolate(f as u32);
+    let a = open(&mut c, l);
+    let data = cmd(a, 1, Op::Put("k".into(), vec![b'v'; 100]));
+    c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+    c.run(100);
+    replica.apply(&c.nodes[l]).unwrap();
+    let (index, data) = (replica.applied(), replica.kv.snapshot());
+    c.nodes[l]
+        .take_snapshot(&mut c.envs[l], index, data)
+        .unwrap();
+
+    // The link stays cut, and this carries what crosses it by hand. The
+    // leader's first append after `now` moves finds the follower behind.
+    let mut chunks = 0;
+    let mut ms = 0;
+    while c.nodes[f].snapshot().index < index {
+        ms += 1;
+        assert!(ms < 1000, "the transfer finishes");
+        c.envs[l].now += MS;
+        c.nodes[l].tick(&mut c.envs[l]).unwrap();
+        for (to, m) in std::mem::take(&mut c.envs[l].outbox) {
+            let is_chunk = matches!(Msg::decode(&m), Some(Msg::InstallSnapshot { .. }));
+            if to != f as u32 {
+                // The third node keeps the leader in office.
+                c.nodes[to as usize]
+                    .step(&mut c.envs[to as usize], l as u32, &m)
+                    .unwrap();
+                for (_, ack) in std::mem::take(&mut c.envs[to as usize].outbox) {
+                    c.nodes[l].step(&mut c.envs[l], to, &ack).unwrap();
+                }
+                continue;
+            }
+            chunks += u32::from(is_chunk);
+            if is_chunk && chunks == 3 {
+                c.restart(f);
+            }
+            if is_chunk && chunks == 6 {
+                continue; // lost
+            }
+            for _ in 0..2 {
+                c.nodes[f].step(&mut c.envs[f], l as u32, &m).unwrap();
+            }
+            for (_, ack) in std::mem::take(&mut c.envs[f].outbox) {
+                c.nodes[l].step(&mut c.envs[l], f as u32, &ack).unwrap();
+            }
+        }
+    }
+    assert!(chunks > 6, "{chunks} chunks");
+    assert_eq!(c.nodes[f].snapshot(), c.nodes[l].snapshot());
 }
 
 /// A batch proposed at once lands in order, in one log write, and every
