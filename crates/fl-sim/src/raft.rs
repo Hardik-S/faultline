@@ -140,6 +140,10 @@ struct Client {
     /// The request in flight: its index in the history, and the node it was
     /// last sent to, the only node whose answer the client will take.
     waiting: Option<(usize, NodeId)>,
+    /// The node it asks first: the last one that answered, as a real client
+    /// (fl-server's) does. Asking at random would waste most of a run on
+    /// nodes that don't lead.
+    leader: NodeId,
 }
 
 impl Client {
@@ -184,6 +188,8 @@ pub struct Run {
     pub trace: u64,
     /// Snapshots installed from a leader, over all nodes.
     pub installs: u64,
+    /// Requests the clients made, all checked for linearizability.
+    pub ops: u64,
     /// Requests still pending when the faults stopped, all answered since.
     pub settled: u64,
 }
@@ -351,6 +357,7 @@ fn run(
             seq: 0,
             at: 0,
             waiting: None,
+            leader: 0,
         })
         .collect();
     let mut history: Vec<Event> = Vec::new();
@@ -413,6 +420,7 @@ fn run(
             let index = match client.waiting {
                 Some((index, _)) => {
                     // Timed out, or told "not the leader": retry elsewhere.
+                    client.leader = rng.random_range(0..n);
                     if faults.retry_with_new_seq {
                         client.seq += 1;
                     }
@@ -455,7 +463,7 @@ fn run(
                     history.len() - 1
                 }
             };
-            let to = rng.random_range(0..n);
+            let to = client.leader;
             client.waiting = Some((index, to));
             client.at = if faults.no_client_timeout {
                 Nanos::MAX
@@ -817,6 +825,7 @@ fn run(
     Ok(Run {
         trace: trace.finish(),
         installs,
+        ops: history.len() as u64,
         settled,
     })
 }

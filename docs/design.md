@@ -202,7 +202,7 @@ since until then its commit index may be behind what an earlier leader
 committed.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 297 of 300 seeds then fail linearizability.
+replica, and 174 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -220,7 +220,7 @@ enough to matter.
 - **What a snapshot holds:** the KV data *and* the session table
   (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
   forgets which requests it applied, and a retry arriving later is
-  applied twice. With `--snapshot-without-sessions` that happens on 150
+  applied twice. With `--snapshot-without-sessions` that happens on 275
   of 2,000 seeds at 3 nodes and 128 at 5. A retry must land on a node
   that loaded such a snapshot covering the retry's first attempt; lost
   answers on client links make that common (it was 16 and 51 before
@@ -292,7 +292,8 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   arrives during a pause is queued and handled in one burst on resume,
   much of it stale.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
-  with a 300 ms timeout and retries elsewhere.
+  with a 300 ms timeout and retries elsewhere. A client stays with the node
+  that last answered it. That makes about 180 ops per run at 3 nodes.
 
 Client links share the network's faults. Requests cross the same `Net` as
 the nodes' messages, so they are lost, late, duplicated, and queued for a
@@ -378,10 +379,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 300 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 280 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 230 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 150 / 2,000 |
+| `--lying-fsync` | forgotten votes and log entries | 295 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 174 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 255 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 275 / 2,000 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
