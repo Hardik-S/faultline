@@ -56,6 +56,7 @@ impl Cluster {
                     election_timeout: 150 * MS,
                     heartbeat: 30 * MS,
                     max_batch: 64,
+                    snapshot_chunk: 16,
                 };
                 Node::open(cfg, env).unwrap()
             })
@@ -81,6 +82,7 @@ impl Cluster {
             election_timeout: 150 * MS,
             heartbeat: 30 * MS,
             max_batch: 64,
+            snapshot_chunk: 16,
         };
         self.nodes[i] = Node::open(cfg, env).unwrap();
     }

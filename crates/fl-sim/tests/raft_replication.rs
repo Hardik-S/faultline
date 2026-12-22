@@ -83,6 +83,7 @@ fn old_term_entry_on_a_majority_waits_for_the_noop() {
         election_timeout: 150 * MS,
         heartbeat: 30 * MS,
         max_batch: 1,
+        snapshot_chunk: 16,
     };
     let mut node = Node::open(cfg, &mut env).unwrap();
     env.now = node.deadline();

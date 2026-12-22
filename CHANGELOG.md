@@ -13,6 +13,8 @@
   session table no longer grows with every client that ever wrote (#28).
   This changes the format of log entries and snapshots: a node refuses a
   0.1.0 data directory.
+- Snapshots cross the network in chunks of 1 MiB (#30). One over 64 MiB,
+  the frame limit, could never reach a follower before.
 
 ## 0.1.0 (2026-12-22)
 

@@ -27,6 +27,8 @@ pub struct Config {
     /// Most entries one AppendEntries carries. A follower far behind catches
     /// up over several round trips instead of in one huge message.
     pub max_batch: usize,
+    /// Most bytes of a snapshot one InstallSnapshot carries.
+    pub snapshot_chunk: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,18 +73,28 @@ pub enum Msg {
         round: u64,
         entries: Vec<Entry>,
     },
-    /// The leader's latest snapshot, for a follower that needs entries the
-    /// leader has compacted away (§7). Answered with an `AppendAck`.
-    // ponytail: the whole state in one message, resent every heartbeat
-    // until acked. Fine for small states; chunk it (offset, done) when a
-    // snapshot outgrows a message.
+    /// A chunk of the leader's latest snapshot, for a follower that needs
+    /// entries the leader has compacted away (§7). Answered with a
+    /// `SnapshotAck` until the follower has all of it, then an `AppendAck`.
     InstallSnapshot {
         term: u64,
         /// The last index the snapshot covers, and the term there.
         index: u64,
         snap_term: u64,
         round: u64,
+        /// Where in the snapshot `data` starts.
+        offset: u64,
+        /// Whether `data` is the end of it.
+        done: bool,
         data: Vec<u8>,
+    },
+    /// The follower holds the first `offset` bytes of the snapshot at
+    /// `index`: send it the chunk that starts there.
+    SnapshotAck {
+        term: u64,
+        index: u64,
+        offset: u64,
+        round: u64,
     },
     /// On success, `index` is the last entry the follower now matches. On
     /// failure, it is the highest index the leader should try as `prev` next.
@@ -101,6 +113,17 @@ pub enum Msg {
 struct Progress {
     next: u64,
     matched: u64,
+    /// The snapshot being sent, by index, and how much of it the follower
+    /// has. Not used once `next` is in the log again.
+    snapshot: (u64, u64),
+}
+
+/// A snapshot arriving in chunks from the leader of `leader_term`. Kept in
+/// memory only: a node that restarts midway is sent it from the start.
+struct Incoming {
+    leader_term: u64,
+    index: u64,
+    data: Vec<u8>,
 }
 
 pub struct Node {
@@ -108,6 +131,7 @@ pub struct Node {
     stable: Stable,
     log: Log,
     snapshots: Snapshots,
+    incoming: Option<Incoming>,
     role: Role,
     /// Highest index known committed. Volatile: a restarted node starts from
     /// its snapshot's index and relearns the rest from the leader.
@@ -166,6 +190,7 @@ impl Node {
             stable,
             log,
             snapshots,
+            incoming: None,
             role: Role::Follower,
             commit,
             votes: BTreeSet::new(),
@@ -559,6 +584,8 @@ impl Node {
                 index,
                 snap_term,
                 round,
+                offset,
+                done,
                 data,
             } => {
                 if t < term {
@@ -580,6 +607,17 @@ impl Node {
                 // the log it covers (keeping any matching suffix), and the
                 // state machine loads it (see `snapshot`).
                 if index > self.commit {
+                    let Some(data) = self.receive_chunk(index, offset, done, &data) else {
+                        let held = self.incoming.as_ref().map_or(0, |i| i.data.len());
+                        let ack = Msg::SnapshotAck {
+                            term,
+                            index,
+                            offset: held as u64,
+                            round,
+                        };
+                        send(env, from, &ack);
+                        return Ok(());
+                    };
                     let snap = Snapshot {
                         index,
                         term: snap_term,
@@ -607,17 +645,7 @@ impl Node {
                 if self.role != Role::Leader || t != term {
                     return Ok(());
                 }
-                self.heard.insert(from);
-                // Success or not, an ack in our term means `from` still
-                // takes us as leader, which is all a ReadIndex round asks.
-                let acked = self.acked.entry(from).or_default();
-                *acked = (*acked).max(round);
-                let confirmed = self.confirmed_round();
-                if let Some(&sent) = self.round_sent.get(&confirmed) {
-                    let until = sent + self.cfg.election_timeout;
-                    self.lease_until = self.lease_until.max(until);
-                }
-                self.round_sent = self.round_sent.split_off(&confirmed);
+                self.heard_from(from, round);
                 let Some(p) = self.progress.get_mut(&from) else {
                     return Ok(());
                 };
@@ -640,8 +668,78 @@ impl Node {
                     self.send_append(env, from);
                 }
             }
+            Msg::SnapshotAck {
+                term: t,
+                index,
+                offset,
+                round,
+            } => {
+                if self.role != Role::Leader || t != term {
+                    return Ok(());
+                }
+                self.heard_from(from, round);
+                let latest = self.snapshots.latest();
+                // Only an ack that moves the transfer, on or back (the
+                // follower restarted), calls for a chunk. Answering a
+                // duplicate too would double the stream each time the
+                // network duplicates an ack; a lost chunk is sent again on
+                // the next heartbeat.
+                if let Some(p) = self.progress.get_mut(&from)
+                    && p.next <= self.log.base()
+                    && p.snapshot != (index, offset)
+                    && index == latest.index
+                    && offset <= latest.data.len() as u64
+                {
+                    p.snapshot = (index, offset);
+                    self.send_append(env, from);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Adds a chunk to the snapshot being received, and returns the whole
+    /// of it once that was the last one. A chunk that doesn't start where
+    /// the data so far ends (lost, late or duplicated ones) changes nothing.
+    fn receive_chunk(
+        &mut self,
+        index: u64,
+        offset: u64,
+        done: bool,
+        chunk: &[u8],
+    ) -> Option<Vec<u8>> {
+        let leader_term = self.term();
+        let same = |i: &Incoming| (i.leader_term, i.index) == (leader_term, index);
+        if !self.incoming.as_ref().is_some_and(same) {
+            self.incoming = Some(Incoming {
+                leader_term,
+                index,
+                data: Vec::new(),
+            });
+        }
+        let data = &mut self.incoming.as_mut().expect("set above").data;
+        if data.len() as u64 != offset {
+            return None;
+        }
+        data.extend_from_slice(chunk);
+        if !done {
+            return None;
+        }
+        self.incoming.take().map(|i| i.data)
+    }
+
+    /// Any ack in our term, a failed one too, means `from` still takes us as
+    /// leader, which is all CheckQuorum and a ReadIndex round ask.
+    fn heard_from(&mut self, from: NodeId, round: u64) {
+        self.heard.insert(from);
+        let acked = self.acked.entry(from).or_default();
+        *acked = (*acked).max(round);
+        let confirmed = self.confirmed_round();
+        if let Some(&sent) = self.round_sent.get(&confirmed) {
+            let until = sent + self.cfg.election_timeout;
+            self.lease_until = self.lease_until.max(until);
+        }
+        self.round_sent = self.round_sent.split_off(&confirmed);
     }
 
     fn has_majority(&self) -> bool {
@@ -664,7 +762,14 @@ impl Node {
             .cfg
             .peers
             .iter()
-            .map(|&p| (p, Progress { next, matched: 0 }))
+            .map(|&p| {
+                let progress = Progress {
+                    next,
+                    matched: 0,
+                    snapshot: (0, 0),
+                };
+                (p, progress)
+            })
             .collect();
         // A no-op in our own term. Entries from earlier terms can't be
         // committed by counting replicas (§5.4.2), so without one, a leader
@@ -708,13 +813,24 @@ impl Node {
         let prev_index = p.next - 1;
         if prev_index < self.log.base() {
             // The follower needs entries we compacted away.
+            // ponytail: a snapshot taken during a transfer restarts it. Keep
+            // the old one until it is sent if transfers ever take longer than
+            // the time between snapshots.
             let snap = self.snapshots.latest();
+            let offset = match p.snapshot {
+                (index, offset) if index == snap.index => offset as usize,
+                _ => 0,
+            };
+            let rest = &snap.data[offset..];
+            let chunk = &rest[..rest.len().min(self.cfg.snapshot_chunk)];
             let msg = Msg::InstallSnapshot {
                 term: self.term(),
                 index: snap.index,
                 snap_term: snap.term,
                 round: self.round,
-                data: snap.data.clone(),
+                offset: offset as u64,
+                done: chunk.len() == rest.len(),
+                data: chunk.to_vec(),
             };
             send(env, to, &msg);
             return;
@@ -762,6 +878,7 @@ impl Msg {
             | Msg::Vote { term, .. }
             | Msg::Append { term, .. }
             | Msg::InstallSnapshot { term, .. }
+            | Msg::SnapshotAck { term, .. }
             | Msg::AppendAck { term, .. } => term,
         }
     }
@@ -804,12 +921,21 @@ impl Msg {
                 index,
                 snap_term,
                 round,
+                offset,
+                done,
                 data,
             } => {
                 tail = data;
-                let len = data.len() as u64;
-                (6, vec![*term, *index, *snap_term, *round, len], &[])
+                let (done, len) = (u64::from(*done), data.len() as u64);
+                let fields = vec![*term, *index, *snap_term, *round, *offset, done, len];
+                (6, fields, &[])
             }
+            Msg::SnapshotAck {
+                term,
+                index,
+                offset,
+                round,
+            } => (7, vec![*term, *index, *offset, *round], &[]),
         };
         let mut out = vec![tag];
         for f in fields {
@@ -875,15 +1001,24 @@ impl Msg {
             },
             6 => {
                 let (term, index, snap_term, round) = (r.word()?, r.word()?, r.word()?, r.word()?);
+                let (offset, done) = (r.word()?, r.bool()?);
                 let len = usize::try_from(r.word()?).ok()?;
                 Msg::InstallSnapshot {
                     term,
                     index,
                     snap_term,
                     round,
+                    offset,
+                    done,
                     data: r.take(len)?.to_vec(),
                 }
             }
+            7 => Msg::SnapshotAck {
+                term: r.word()?,
+                index: r.word()?,
+                offset: r.word()?,
+                round: r.word()?,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(msg)

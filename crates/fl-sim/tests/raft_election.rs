@@ -185,7 +185,15 @@ fn messages_round_trip_and_reject_garbage() {
             index: 40,
             snap_term: 4,
             round: 2,
+            offset: 1 << 20,
+            done: true,
             data: b"state".to_vec(),
+        },
+        Msg::SnapshotAck {
+            term: 5,
+            index: 40,
+            offset: 1 << 20,
+            round: 2,
         },
     ] {
         assert_eq!(Msg::decode(&m.encode()), Some(m.clone()));
@@ -241,6 +249,7 @@ fn votes_only_for_an_up_to_date_log() {
             election_timeout: 150_000_000,
             heartbeat: 30_000_000,
             max_batch: 64,
+            snapshot_chunk: 16,
         };
         let mut node = Node::open(cfg, &mut env).unwrap();
         let ask = Msg::RequestVote {
