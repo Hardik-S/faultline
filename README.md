@@ -2,7 +2,7 @@
 
 A Raft-replicated key-value store on its own LSM storage engine. A deterministic simulator breaks it on purpose with partitions, crashes, clock skew and disk faults, and a linearizability checker verifies every history.
 
-> 2,000 seeds × 20 simulated seconds (about 180 linearizability-checked client ops each) pass at 3 and 5 nodes under drops, duplicates, reordering, partitions, crashes, bit rot, clock drift, GC pauses and lossy client links, and every request still pending when the faults stop is answered within 5 s. Each of the 2 bugs the simulator found is in [BUGS.md](BUGS.md) with its replay seed. A 3-node localhost cluster does 2,426 ops/s at 50/50 reads/writes (p99 24 ms) and 3,151 ops/s at 95/5 (p99 18 ms): see [docs/bench.md](docs/bench.md).
+> 2,000 seeds × 20 simulated seconds (about 160 linearizability-checked client ops each) pass at 3 and 5 nodes under drops, duplicates, reordering, partitions, crashes, bit rot, clock drift, GC pauses and lossy client links, and every request still pending when the faults stop is answered within 5 s. Each of the 2 bugs the simulator found is in [BUGS.md](BUGS.md) with its replay seed. A 3-node localhost cluster does 2,426 ops/s at 50/50 reads/writes (p99 24 ms) and 3,151 ops/s at 95/5 (p99 18 ms): see [docs/bench.md](docs/bench.md).
 
 **Status:** storage engine, Raft (with PreVote, CheckQuorum, ReadIndex and snapshots), the KV state machine and the linearizability checker are in. The decisions are in [DECISIONS.md](DECISIONS.md), and how it all fits together is in [docs/design.md](docs/design.md). Each bug the simulator finds is logged in [BUGS.md](BUGS.md) with the seed that reproduces it.
 
@@ -27,8 +27,8 @@ cargo run --release -p fl-sim -- --seeds 0..20 --lying-fsync   # a disk that lie
 cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000       # Raft safety on a 5-node cluster
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..200 --lying-fsync   # forgotten votes and log entries: nearly every seed fails
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --retry-new-seq # retries the session table can't see: most seeds fail linearizability
-cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --stale-reads   # any node answers gets from its own state: every seed fails
-cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000 --snapshot-without-sessions # snapshots forget the session table: 128 seeds fail linearizability
+cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --stale-reads   # any node answers gets from its own state: about half the seeds fail
+cargo run --release -p fl-sim -- --raft 5 --seeds 0..2000 --snapshot-without-sessions # snapshots forget the session table: most seeds fail linearizability
 cargo run --release -p fl-sim -- --raft 3 --seeds 0..300 --no-client-timeout # clients never give up on a node: nearly every seed fails liveness
 ```
 

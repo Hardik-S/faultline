@@ -6,11 +6,13 @@
 //! peer that is down is dropped, which Raft already tolerates.
 //!
 //! The first frame on a connection says who is calling: `0 | id: u32 LE`
-//! for a peer, `1` for a client. A client then sends `fl_kv::Command`s,
-//! one at a time, and gets back one frame per command:
-//! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding);
+//! for a peer, `1` for a client. A client then sends `fl_kv::Request`s,
+//! one at a time, and gets back one frame per request:
+//! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
+//!   session is open (`id: u64 LE`);
 //! - `1`: this node doesn't lead (or can't serve reads yet): try another;
-//! - `2`: the command didn't decode.
+//! - `2`: the request didn't decode;
+//! - `3`: the command's session doesn't exist, so it was not applied.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
 //! request that loses its leader midway gets no answer, and the client
@@ -20,7 +22,7 @@
 use crate::env::{FileDisk, OsEnv};
 use crate::frame;
 use fl_env::{Env, Nanos, NodeId};
-use fl_kv::{Command, Op, Replica, Reply};
+use fl_kv::{Command, Op, Outcome, Replica, Reply, Request};
 use fl_raft::node::{self, Node, Role};
 use std::collections::HashMap;
 use std::io;
@@ -55,6 +57,7 @@ enum Event {
 pub const OK: u8 = 0;
 pub const NOT_LEADER: u8 = 1;
 pub const MALFORMED: u8 = 2;
+pub const EXPIRED: u8 = 3;
 
 /// A running node. Dropping it doesn't stop it; `stop` does.
 pub struct Handle {
@@ -213,7 +216,7 @@ fn node_loop(
     let mut node = Node::open(raft, &mut env)?;
     let mut replica = Replica::default();
     let mut clients: HashMap<u64, TcpStream> = HashMap::new();
-    // Writes proposed here, by `(client, seq)`: the connection to answer.
+    // Requests proposed here, by `Request::id`: the connection to answer.
     let mut writes: HashMap<(u64, u64), u64> = HashMap::new();
     // ReadIndex reads started here: read id -> (connection, key).
     let mut reads: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
@@ -229,7 +232,7 @@ fn node_loop(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        // Writes to propose this turn: `((client, seq), connection, command)`.
+        // What to propose this turn: `(Request::id, connection, request)`.
         let mut batch: Vec<((u64, u64), u64, Vec<u8>)> = Vec::new();
         for ev in first.into_iter().chain(rx.try_iter().take(1024)) {
             match ev {
@@ -247,17 +250,17 @@ fn node_loop(
                 Event::Gone(conn) => {
                     clients.remove(&conn);
                 }
-                Event::Request(conn, req) => match Command::decode(&req) {
+                Event::Request(conn, req) => match Request::decode(&req) {
                     None => answer_client(&mut clients, conn, &[MALFORMED]),
-                    Some(Command {
+                    Some(Request::Command(Command {
                         op: Op::Get(key), ..
-                    }) => match node.read_index(&mut env) {
+                    })) => match node.read_index(&mut env) {
                         Some(id) => {
                             reads.insert(id, (conn, key));
                         }
                         None => answer_client(&mut clients, conn, &[NOT_LEADER]),
                     },
-                    Some(cmd) => batch.push(((cmd.client, cmd.seq), conn, req)),
+                    Some(request) => batch.push((request.id(), conn, req)),
                 },
             }
         }
@@ -274,9 +277,14 @@ fn node_loop(
         }
         node.tick(&mut env)?;
         for a in replica.apply(&node)? {
-            if let (Some(reply), Some(conn)) = (a.reply, writes.remove(&(a.cmd.client, a.cmd.seq)))
-            {
-                answer_client(&mut clients, conn, &ok(&reply));
+            let Some(conn) = writes.remove(&a.request.id()) else {
+                continue; // proposed elsewhere, or a retry already answered
+            };
+            match a.outcome {
+                Outcome::Reply(reply) => answer_client(&mut clients, conn, &ok(&reply.encode())),
+                Outcome::Opened(id) => answer_client(&mut clients, conn, &ok(&id.to_le_bytes())),
+                Outcome::Expired => answer_client(&mut clients, conn, &[EXPIRED]),
+                Outcome::Stale => {}
             }
         }
         let applied = replica.applied();
@@ -287,7 +295,7 @@ fn node_loop(
             }
             if let Some((conn, key)) = reads.remove(&id) {
                 let value = replica.kv.get(&key).map(<[u8]>::to_vec);
-                answer_client(&mut clients, conn, &ok(&Reply::Value(value)));
+                answer_client(&mut clients, conn, &ok(&Reply::Value(value).encode()));
             }
             false
         });
@@ -305,10 +313,8 @@ fn node_loop(
     Ok(())
 }
 
-fn ok(reply: &Reply) -> Vec<u8> {
-    let mut out = vec![OK];
-    out.extend_from_slice(&reply.encode());
-    out
+fn ok(answer: &[u8]) -> Vec<u8> {
+    [&[OK], answer].concat()
 }
 
 /// A client that can't take its answer is dropped; it will reconnect.
@@ -370,6 +376,22 @@ mod tests {
         }
     }
 
+    /// A client whose session the cluster doesn't know opens another and
+    /// writes under that, if it knows the refused attempt was the only one.
+    #[test]
+    fn a_client_replaces_an_expired_session() {
+        let nodes = cluster("expired", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(addrs);
+        c.put(b"k", b"1").unwrap();
+        c.session = u64::MAX;
+        c.put(b"k", b"2").unwrap();
+        assert_eq!(c.get(b"k").unwrap(), Some(b"2".to_vec()));
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
     /// Puts, gets and a cas go through whichever node leads, wherever the
     /// client starts. With the leader stopped, the cluster keeps serving, and everything written
     /// before the stop reads back.
@@ -377,7 +399,7 @@ mod tests {
     fn clients_read_their_writes_across_a_leader_stop() {
         let mut nodes = cluster("kv", 3);
         let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
-        let mut c = crate::client::Client::new(1, addrs.clone());
+        let mut c = crate::client::Client::new(addrs.clone());
         for i in 0..20u32 {
             c.put(format!("k{i}").as_bytes(), &i.to_le_bytes()).unwrap();
         }
@@ -392,7 +414,7 @@ mod tests {
 
         let l = wait_for_one_leader(&nodes);
         nodes.remove(l).stop().unwrap();
-        let mut c2 = crate::client::Client::new(2, addrs);
+        let mut c2 = crate::client::Client::new(addrs);
         c2.put(b"after", b"stop").unwrap();
         assert_eq!(c2.get(b"k1").unwrap(), Some(b"one".to_vec()));
         for i in 2..20u32 {

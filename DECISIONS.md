@@ -113,3 +113,9 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 - **No squash merges.** Use rebase or merge commits.
 - One logical change per commit, together with its test.
 - Every feature starts as an issue, and the PR links it.
+
+## D11. Sessions are opened through the log and expire (extends D6)
+- **A session's id is the log index of the entry that opened it**, not a number the client picks. Two clients can't share one, and an expired id never comes back.
+- **Expiry counts log entries, not time.** Replicas apply an entry at different times and have no common clock, so a time limit would drop a session on one replica and keep it on another.
+- **A command from an unknown session is refused.** Applying it as a new client's first would apply a late retry twice, which is what D6 exists to prevent.
+- **The cost:** a write retried after its session expired has an unknown outcome, and the client reports that instead of guessing.

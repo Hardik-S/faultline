@@ -9,6 +9,10 @@
   at any disk operation, and keeps what it had already sent.
 - Simulated client requests cross the lossy network too, so nodes get them
   late and twice (#26).
+- Clients open sessions through the log, and idle ones expire, so the
+  session table no longer grows with every client that ever wrote (#28).
+  This changes the format of log entries and snapshots: a node refuses a
+  0.1.0 data directory.
 
 ## 0.1.0 (2026-12-22)
 

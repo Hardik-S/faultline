@@ -202,7 +202,7 @@ since until then its commit index may be behind what an earlier leader
 committed.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 174 of 300 seeds then fail linearizability.
+replica, and 166 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -218,14 +218,10 @@ enough to matter.
 ### Snapshots and log compaction (§7)
 
 - **What a snapshot holds:** the KV data *and* the session table
-  (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
-  forgets which requests it applied, and a retry arriving later is
-  applied twice. With `--snapshot-without-sessions` that happens on 275
-  of 2,000 seeds at 3 nodes and 128 at 5. A retry must land on a node
-  that loaded such a snapshot covering the retry's first attempt; lost
-  answers on client links make that common (it was 16 and 51 before
-  client links lost anything), and it is exactly the bug D6 exists to
-  prevent.
+  (`Kv::snapshot`). A node that loads a snapshot without the sessions
+  refuses, as expired, writes that the other replicas apply (§4), so its
+  data falls behind theirs. Once it leads, gets return old values:
+  `--snapshot-without-sessions` fails on 219 of 300 seeds at 3 nodes.
 - **Durability:** the latest snapshot is the last intact record of a
   WAL-framed file, so a crash mid-save keeps the old one. Each save first
   switches to a second file (`fl_raft::latest`): it copies the current
@@ -254,14 +250,32 @@ enough to matter.
 
 ## 4. Clients and sessions (D6)
 
-Every command carries `(client, seq)`. A client has one request in flight
-and retries it, under the same seq, on another node after a timeout. The
-session table keeps each client's last seq and reply. A retry of an
+A client opens a session through the log before its first write, and the
+index of that entry is the session's id: unique, and never used again.
+Every command then carries `(client, seq)`, the session and a number. A
+client has one request in flight and retries it, under the same seq, on
+another node after a timeout. The session table keeps each client's last
+seq and reply. A retry of an
 applied request gets the saved reply, and an older seq is a late
 duplicate that changes nothing. This is what makes retries safe when a
 leader dies after committing but before answering. The teeth:
-`--retry-new-seq` gives each retry a fresh seq, and 201 of 300 seeds then
+`--retry-new-seq` gives each retry a fresh seq, and 227 of 300 seeds then
 fail linearizability.
+
+**Expiry (D11).** A session unused for more log entries than its limit is
+dropped the next time any session is opened. That bounds the table, and
+since the log decides, every replica drops the same sessions at the same
+entry. A command from a session the store doesn't know is refused, never
+applied as if from a new client: it may be a late retry of a write that
+was applied while the session existed. A client told so knows that *this*
+attempt changed nothing. If it was the only attempt, fl-server's client
+sends the write again in a new session. If an earlier one went
+unanswered, the outcome is unknown and the caller gets an error.
+
+In the campaign clients come and go and limits are 5 to 40 entries, so
+sessions expire while retries are in flight: over 2,000 seeds at 3 nodes,
+2,716 requests were given up that way. The history keeps them as pending,
+free to have happened or not.
 
 Over TCP (`fl-server`) the same protocol runs as frames: a node that
 doesn't lead answers `NOT_LEADER` at once, writes are answered when
@@ -293,7 +307,9 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   much of it stale.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
   with a 300 ms timeout and retries elsewhere. A client stays with the node
-  that last answered it. That makes about 180 ops per run at 3 nodes.
+  that last answered it. That makes about 160 ops per run at 3 nodes.
+  Before one request in ten, a client leaves and a new one takes its
+  place, with a session that may go only 5 to 40 log entries unused.
 
 Client links share the network's faults. Requests cross the same `Net` as
 the nodes' messages, so they are lost, late, duplicated, and queued for a
@@ -354,7 +370,7 @@ answered within 5 s, or the run fails as "not live". 5 s covers the
 slowest recovery the faults allow: a crashed node is back within 1 s, a
 pause ends within 0.5 s, and then an election takes a few timeouts and a
 client retries every 0.3 s. A rotted node stays down, and the majority
-left must still answer. Over 2,000 seeds at 3 nodes, 5,640 requests were
+left must still answer. Over 2,000 seeds at 3 nodes, 5,847 requests were
 in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker
@@ -379,10 +395,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 295 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 174 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 255 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 275 / 2,000 |
+| `--lying-fsync` | forgotten votes and log entries | 299 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 166 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 227 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 219 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 

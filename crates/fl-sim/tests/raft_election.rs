@@ -37,20 +37,21 @@ fn campaign_installs_snapshots() {
 
 /// The checks have teeth: when a crash can roll back what a node synced,
 /// seeds catch both a forgotten vote (two leaders in one term) and a
-/// forgotten log entry (a leader missing a committed entry).
+/// forgotten log entry (a leader missing a committed entry). The first is
+/// rare, about 7 seeds in 1,000, so this scans until it finds one.
 #[test]
 fn lying_fsync_breaks_safety() {
-    let errs: Vec<String> = (0..200)
-        .filter_map(|seed| {
-            let lying = Faults {
-                lying_fsync: true,
-                ..Faults::default()
-            };
-            run_raft(seed, 3, lying).err()
-        })
-        .collect();
-    assert!(errs.iter().any(|e| e.contains("both led term")));
-    assert!(errs.iter().any(|e| e.contains("committed in term")));
+    let lying = Faults {
+        lying_fsync: true,
+        ..Faults::default()
+    };
+    let finds = |what: &str| {
+        (0..1000)
+            .filter_map(|seed| run_raft(seed, 3, lying).err())
+            .any(|e| e.contains(what))
+    };
+    assert!(finds("both led term"));
+    assert!(finds("committed in term"));
 }
 
 /// The linearizability check has teeth: when retries get a fresh seq, the
@@ -85,12 +86,9 @@ fn reads_without_read_index_are_not_linearizable() {
 }
 
 /// And for snapshots: one that drops the session table makes a node that
-/// loads it forget which requests it applied, so a retry arriving after
-/// that is applied twice. A retry has to land on a node that loaded such
-/// a snapshot covering its first attempt, which lost replies make common:
-/// a write that committed but whose answer was lost is exactly what gets
-/// retried (275 of 2,000 seeds fail at 3 nodes; 16 when replies were never
-/// lost). 11 of the 100 scanned here fail.
+/// loads it refuse writes the other replicas apply, so its data falls
+/// behind theirs, and once it leads, gets return old values (219 of 300
+/// seeds fail at 3 nodes).
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
     let faults = Faults {

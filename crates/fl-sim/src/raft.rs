@@ -25,7 +25,7 @@ use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
 use fl_check::Event;
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
-use fl_kv::{Command, Op, Replica, Reply};
+use fl_kv::{Command, Op, Outcome, Replica, Reply, Request};
 use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
@@ -110,8 +110,9 @@ struct Slot {
     /// snapshots it was sent (InstallSnapshot) apart from its own.
     snap_index: u64,
     replica: Replica,
-    /// ReadIndex reads started on this node, by read id.
-    reads: BTreeMap<u64, Command>,
+    /// ReadIndex reads started on this node, by read id: the request's id,
+    /// and the key.
+    reads: BTreeMap<u64, ((u64, u64), Vec<u8>)>,
     /// Reads the node confirmed, as `(read id, index)`, waiting for the
     /// replica to apply through `index`.
     ready: Vec<(u64, u64)>,
@@ -134,7 +135,13 @@ impl Slot {
 /// don't cut clients off.
 struct Client {
     id: u64,
+    /// Its session's id; `None` before it has one. It then opens one, and
+    /// only once that is answered sends the request it has in flight.
+    session: Option<u64>,
     seq: u64,
+    /// `Request::id` of what it last sent, or `(0, 0)`, which is no
+    /// request's, once its session has just opened.
+    sent: (u64, u64),
     /// When the client next acts: sends a new request, or retries.
     at: Nanos,
     /// The request in flight: its index in the history, and the node it was
@@ -147,11 +154,11 @@ struct Client {
 }
 
 impl Client {
-    /// The history index of the request `cmd` from this client, if the
-    /// client still wants node `id`'s answer to it.
-    fn wants(&self, cmd: &Command, id: NodeId) -> Option<usize> {
+    /// The history index of what the client is waiting for, if `request` is
+    /// what it last sent, to node `id`.
+    fn wants(&self, request: (u64, u64), id: NodeId) -> Option<usize> {
         let (index, to) = self.waiting?;
-        (to == id && cmd.seq == self.seq).then_some(index)
+        (to == id && request == self.sent).then_some(index)
     }
 }
 
@@ -171,8 +178,8 @@ pub struct Faults {
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
     /// Snapshots keep the data but not the session table, so a node that
-    /// loads one forgets which requests it applied, and a retry arriving
-    /// after that is applied again (what `Kv::snapshot` documents).
+    /// loads one refuses, as expired, writes the other replicas apply (what
+    /// `Kv::snapshot` documents).
     pub snapshot_without_sessions: bool,
     /// A client never times out: it waits for the node it asked, however
     /// long, so a request sent to a node that then crashes, pauses past its
@@ -190,6 +197,8 @@ pub struct Run {
     pub installs: u64,
     /// Requests the clients made, all checked for linearizability.
     pub ops: u64,
+    /// Requests given up because their session had expired.
+    pub expired: u64,
     /// Requests still pending when the faults stopped, all answered since.
     pub settled: u64,
 }
@@ -322,7 +331,10 @@ fn run(
     // the only way an old-term entry gets acked on its own (Figure 8).
     let max_batch = rng.random_range(1..=64);
     let snap_every = rng.random_range(5..=40);
+    // Short, so that sessions expire while their clients still retry.
+    let idle = rng.random_range(5..=40);
     let mut installs = 0;
+    let mut expired = 0;
     let mut net = Net::new(NetFaults {
         drop: 0.05,
         duplicate: 0.05,
@@ -354,7 +366,9 @@ fn run(
     let mut clients: Vec<Client> = (0..CLIENTS)
         .map(|id| Client {
             id,
+            session: None,
             seq: 0,
+            sent: (0, 0),
             at: 0,
             waiting: None,
             leader: 0,
@@ -419,10 +433,12 @@ fn run(
             let client = &mut clients[c];
             let index = match client.waiting {
                 Some((index, _)) => {
-                    // Timed out, or told "not the leader": retry elsewhere.
-                    client.leader = rng.random_range(0..n);
-                    if faults.retry_with_new_seq {
-                        client.seq += 1;
+                    if client.sent != (0, 0) {
+                        // Timed out, or told "not the leader": retry elsewhere.
+                        client.leader = rng.random_range(0..n);
+                        if faults.retry_with_new_seq {
+                            client.seq += 1;
+                        }
                     }
                     index
                 }
@@ -432,6 +448,9 @@ fn run(
                 }
                 None => {
                     client.seq += 1;
+                    if rng.random_bool(0.1) {
+                        client.session = None; // left; a new client came
+                    }
                     let key = KEYS[rng.random_range(0..KEYS.len())];
                     let value = format!("{}.{}", client.id, client.seq).into_bytes();
                     let op = match rng.random_range(0..10) {
@@ -470,16 +489,23 @@ fn run(
             } else {
                 now + CLIENT_TIMEOUT
             };
-            let cmd = Command {
-                client: client.id,
-                seq: client.seq,
-                op: history[index].op.clone(),
+            let request = match client.session {
+                Some(session) => Request::Command(Command {
+                    client: session,
+                    seq: client.seq,
+                    op: history[index].op.clone(),
+                }),
+                None => Request::Open {
+                    nonce: rng.random(),
+                    idle,
+                },
             };
+            client.sent = request.id();
             ("client", now, client.id, to).hash(&mut trace);
             let request = Message {
                 from: n + client.id as NodeId,
                 to,
-                payload: cmd.encode(),
+                payload: request.encode(),
             };
             net.send(&mut rng, now, request);
             continue;
@@ -506,30 +532,39 @@ fn run(
             let r = if m.from < n {
                 node.step(&mut env, m.from, &m.payload)
             } else {
-                let cmd = Command::decode(&m.payload).expect("the network keeps bytes intact");
-                let client = &mut clients[cmd.client as usize];
-                let taken = if !matches!(cmd.op, Op::Get(_)) {
-                    node.propose(&mut env, m.payload).map(|i| i.is_some())
-                } else if faults.stale_reads {
-                    if let Some(index) = client.wants(&cmd, m.to) {
-                        let value = slot.replica.kv.get(cmd.op.key());
-                        let reply = Reply::Value(value.map(<[u8]>::to_vec));
-                        answer(client, &mut history[index], reply, now, &net, env.rng);
+                let request = Request::decode(&m.payload).expect("the network keeps bytes intact");
+                let client = &mut clients[(m.from - n) as usize];
+                let wanted = client.wants(request.id(), m.to);
+                let get = match &request {
+                    Request::Command(Command {
+                        op: Op::Get(key), ..
+                    }) => Some(key),
+                    _ => None,
+                };
+                let taken = match get {
+                    None => node.propose(&mut env, m.payload).map(|i| i.is_some()),
+                    Some(key) if faults.stale_reads => {
+                        if let Some(index) = wanted {
+                            let value = slot.replica.kv.get(key).map(<[u8]>::to_vec);
+                            let reply = Reply::Value(value);
+                            answer(client, &mut history[index], reply, now, &net, env.rng);
+                        }
+                        Ok(true)
                     }
-                    Ok(true)
-                } else {
                     // A get needs no log entry: ReadIndex confirms that this
                     // node still leads, and its replica answers.
-                    let read = node.read_index(&mut env);
-                    if let Some(read) = read {
-                        slot.reads.insert(read, cmd.clone());
+                    Some(key) => {
+                        let read = node.read_index(&mut env);
+                        if let Some(read) = read {
+                            slot.reads.insert(read, (request.id(), key.clone()));
+                        }
+                        Ok(read.is_some())
                     }
-                    Ok(read.is_some())
                 };
                 // Not the leader: once the client hears so, it tries another
                 // node. If that answer is lost, it times out.
                 if matches!(taken, Ok(false))
-                    && client.wants(&cmd, m.to).is_some()
+                    && wanted.is_some()
                     && !env.rng.random_bool(net.faults.drop)
                 {
                     client.at = now + net.delay(env.rng) + 10 * MS;
@@ -655,9 +690,35 @@ fn run(
                 .apply(&*node)
                 .map_err(|e| fail(now, format!("node {id}: {e}")))?;
             for a in applied {
-                let client = &mut clients[a.cmd.client as usize];
-                if let (Some(reply), Some(index)) = (a.reply, client.wants(&a.cmd, id)) {
-                    answer(client, &mut history[index], reply, now, &net, &mut rng);
+                let request = a.request.id();
+                let Some((client, index)) = clients
+                    .iter_mut()
+                    .find_map(|c| c.wants(request, id).map(|index| (c, index)))
+                else {
+                    continue;
+                };
+                match a.outcome {
+                    Outcome::Reply(reply) => {
+                        answer(client, &mut history[index], reply, now, &net, &mut rng);
+                    }
+                    // It sends the request it opened the session for once it
+                    // hears. If it doesn't, it times out and opens another.
+                    Outcome::Opened(session) if !rng.random_bool(net.faults.drop) => {
+                        client.session = Some(session);
+                        client.sent = (0, 0);
+                        client.at = now + net.delay(&mut rng);
+                    }
+                    // Refused, but an earlier attempt may have been applied,
+                    // and the client can't tell. It gives the request up,
+                    // which stays pending in the history, and opens a new
+                    // session for its next one.
+                    Outcome::Expired if !rng.random_bool(net.faults.drop) => {
+                        expired += 1;
+                        client.session = None;
+                        client.waiting = None;
+                        client.at = now + net.delay(&mut rng);
+                    }
+                    Outcome::Opened(_) | Outcome::Expired | Outcome::Stale => {}
                 }
             }
 
@@ -693,10 +754,12 @@ fn run(
                 if index > applied {
                     return true;
                 }
-                if let Some(cmd) = slot.reads.remove(&read) {
-                    let client = &mut clients[cmd.client as usize];
-                    if let Some(index) = client.wants(&cmd, id) {
-                        let value = slot.replica.kv.get(cmd.op.key());
+                if let Some((request, key)) = slot.reads.remove(&read) {
+                    let client = clients
+                        .iter_mut()
+                        .find_map(|c| c.wants(request, id).map(|index| (c, index)));
+                    if let Some((client, index)) = client {
+                        let value = slot.replica.kv.get(&key);
                         let reply = Reply::Value(value.map(<[u8]>::to_vec));
                         answer(client, &mut history[index], reply, now, &net, &mut rng);
                     }
@@ -826,6 +889,7 @@ fn run(
         trace: trace.finish(),
         installs,
         ops: history.len() as u64,
+        expired,
         settled,
     })
 }
