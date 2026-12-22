@@ -48,9 +48,11 @@ pub struct Command {
 pub enum Request {
     /// Opens a session. The client picks `nonce` at random, only to
     /// recognise the answer. A retry opens another session, which goes
-    /// unused.
+    /// unused until it expires: when `idle` log entries (at most `MAX_IDLE`)
+    /// have passed since its last command.
     Open {
         nonce: u64,
+        idle: u64,
     },
     Command(Command),
 }
@@ -80,19 +82,24 @@ pub enum Reply {
     Cas(bool),
 }
 
+/// The longest a session can go unused, in log entries, and so the most
+/// sessions there can be. A retry must arrive within it: at 4,000 writes a
+/// second this is 25 s, and fl-server's client gives up after 10.
+pub const MAX_IDLE: u64 = 100_000;
+
 /// One client's last command: its `seq` (0 before the first one) and reply.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Session {
     seq: u64,
     reply: Option<Reply>,
+    /// The log index of its last command, or of its opening.
+    used: u64,
+    idle: u64,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Kv {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
-    // ponytail: one entry per client, kept forever. Fine for a bounded set of
-    // clients; expire idle sessions (by log index, so every replica agrees)
-    // once clients come and go.
     sessions: BTreeMap<u64, Session>,
 }
 
@@ -100,21 +107,33 @@ impl Kv {
     /// Applies the request at log index `index`.
     pub fn apply(&mut self, index: u64, request: &Request) -> Outcome {
         match request {
-            Request::Open { .. } => {
-                self.sessions.insert(index, Session::default());
+            Request::Open { idle, .. } => {
+                // Only opens add sessions, so dropping idle ones here bounds
+                // the table. The log decides which, not a clock, so every
+                // replica drops the same ones at the same entry.
+                // ponytail: scans every session per open; keep them ordered
+                // by expiry if opens get frequent.
+                self.sessions.retain(|_, s| index - s.used <= s.idle);
+                let session = Session {
+                    used: index,
+                    idle: (*idle).min(MAX_IDLE),
+                    ..Session::default()
+                };
+                self.sessions.insert(index, session);
                 Outcome::Opened(index)
             }
-            Request::Command(cmd) => self.command(cmd),
+            Request::Command(cmd) => self.command(index, cmd),
         }
     }
 
     /// Applies `cmd` once. A retry of the client's latest `seq` returns the
     /// saved reply. A command from an unknown session is refused: it could be
     /// a retry of one applied before the session was dropped.
-    fn command(&mut self, cmd: &Command) -> Outcome {
+    fn command(&mut self, index: u64, cmd: &Command) -> Outcome {
         let Some(session) = self.sessions.get_mut(&cmd.client) else {
             return Outcome::Expired;
         };
+        session.used = index;
         if cmd.seq < session.seq {
             return Outcome::Stale;
         }
@@ -156,7 +175,7 @@ impl Kv {
     /// commands every other replica applies, and its data would diverge.
     ///
     /// Format: `version: u8 = 2 | count: u32 LE | (key, value)*` then
-    /// `count: u32 LE | (client: u64 LE, seq: u64 LE, reply)*`, with byte
+    /// `count: u32 LE | (client, seq, used, idle: u64 LE, reply)*`, with byte
     /// strings as in commands and a reply as `0` + optional value, `1`,
     /// `2` + `0 | 1`, or `3` for none yet.
     pub fn snapshot(&self) -> Vec<u8> {
@@ -167,10 +186,11 @@ impl Kv {
             put_bytes(&mut out, v);
         }
         out.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());
-        for (client, Session { seq, reply }) in &self.sessions {
-            out.extend_from_slice(&client.to_le_bytes());
-            out.extend_from_slice(&seq.to_le_bytes());
-            match reply {
+        for (client, s) in &self.sessions {
+            for n in [*client, s.seq, s.used, s.idle] {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            match &s.reply {
                 Some(reply) => reply.put(&mut out),
                 None => out.push(NO_REPLY),
             }
@@ -200,15 +220,20 @@ impl Kv {
             kv.data.insert(k, v);
         }
         for _ in 0..r.u32()? {
-            let client = r.u64()?;
-            let seq = r.u64()?;
+            let (client, seq, used, idle) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
             let reply = if r.0.first() == Some(&NO_REPLY) {
                 r.take(1)?;
                 None
             } else {
                 Some(Reply::read(&mut r)?)
             };
-            kv.sessions.insert(client, Session { seq, reply });
+            let session = Session {
+                seq,
+                reply,
+                used,
+                idle,
+            };
+            kv.sessions.insert(client, session);
         }
         r.0.is_empty().then_some(kv)
     }
@@ -324,7 +349,7 @@ impl Replica {
 }
 
 // Wire format, in a Raft entry's data: `version: u8 = 2 | tag: u8`, then
-// for `Open` (tag 4) `nonce: u64 LE`, and for a command `client: u64 LE |
+// for `Open` (tag 4) `nonce: u64 LE | idle: u64 LE`, and for a command `client: u64 LE |
 // seq: u64 LE` and the op's byte strings, each `len: u32 LE | bytes`, and
 // an optional one as `0`, or `1` and the string. Version 1 had no sessions
 // to open: its logs and snapshots are refused, not misread.
@@ -335,16 +360,17 @@ impl Request {
     /// or an open's nonce with seq 0, which no command has.
     pub fn id(&self) -> (u64, u64) {
         match self {
-            Request::Open { nonce } => (*nonce, 0),
+            Request::Open { nonce, .. } => (*nonce, 0),
             Request::Command(cmd) => (cmd.client, cmd.seq),
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let Command { client, seq, op } = match self {
-            Request::Open { nonce } => {
+            Request::Open { nonce, idle } => {
                 let mut out = vec![VERSION, 4];
                 out.extend_from_slice(&nonce.to_le_bytes());
+                out.extend_from_slice(&idle.to_le_bytes());
                 return out;
             }
             Request::Command(cmd) => cmd,
@@ -378,7 +404,10 @@ impl Request {
         }
         let tag = r.take(1)?[0];
         let request = if tag == 4 {
-            Request::Open { nonce: r.u64()? }
+            Request::Open {
+                nonce: r.u64()?,
+                idle: r.u64()?,
+            }
         } else {
             let (client, seq, key) = (r.u64()?, r.u64()?, r.bytes()?);
             if seq == 0 {
@@ -460,11 +489,15 @@ mod tests {
         kv.apply(0, &request)
     }
 
+    fn open(idle: u64) -> Request {
+        Request::Open { nonce: 7, idle }
+    }
+
     /// An empty store with sessions 1 to 5 open.
     fn sessions() -> Kv {
         let mut kv = Kv::default();
         for index in 1..=5 {
-            kv.apply(index, &Request::Open { nonce: 0 });
+            kv.apply(index, &open(100));
         }
         kv
     }
@@ -486,6 +519,32 @@ mod tests {
         assert_eq!(kv.get(b"x"), Some(&b"b"[..]));
     }
 
+    /// Session 1 may idle for 10 entries. At exactly 10 it stays. After one
+    /// more it goes, and the retry of its last put, which would bring back
+    /// an overwritten value, is refused. Session 2, used meanwhile, stays,
+    /// and a restored snapshot drops the same sessions.
+    #[test]
+    fn an_idle_session_expires_and_its_retry_is_refused() {
+        let mut kv = Kv::default();
+        kv.apply(1, &open(10));
+        kv.apply(2, &open(10));
+        kv.apply(3, &cmd(1, 1, put("x", "a")));
+        kv.apply(4, &cmd(2, 1, put("x", "b")));
+        kv.apply(13, &open(10));
+        assert_eq!(kv.sessions.len(), 3, "10 entries idle is not too long");
+        let mut restored = Kv::restore(&kv.snapshot()).unwrap();
+        for kv in [&mut kv, &mut restored] {
+            kv.apply(14, &cmd(2, 2, Op::Get("x".into())));
+            kv.apply(15, &open(u64::MAX));
+            assert!(kv.sessions.keys().eq(&[2, 13, 15]));
+            assert_eq!(kv.sessions[&15].idle, MAX_IDLE);
+            let retry = cmd(1, 1, put("x", "a"));
+            assert_eq!(kv.apply(16, &retry), Outcome::Expired);
+            assert_eq!(kv.get(b"x"), Some(&b"b"[..]));
+        }
+        assert_eq!(kv, restored);
+    }
+
     /// A command under a session nobody opened is refused and changes
     /// nothing: it might be a retry the table no longer knows.
     #[test]
@@ -500,7 +559,7 @@ mod tests {
     #[test]
     fn a_session_is_named_by_its_log_index() {
         let mut kv = Kv::default();
-        let open = Request::Open { nonce: 7 };
+        let open = open(100);
         assert_eq!(kv.apply(3, &open), Outcome::Opened(3));
         assert_eq!(kv.apply(5, &open), Outcome::Opened(5));
         assert_eq!(kv.apply(6, &cmd(5, 1, put("x", "a"))), DONE);
@@ -643,7 +702,7 @@ mod tests {
             assert_eq!(Request::decode(&longer), None);
         }
         assert_eq!(Request::decode(&[]), None, "a no-op is not a command");
-        let open = Request::Open { nonce: 1 << 40 };
+        let open = open(1 << 40);
         let mut bytes = open.encode();
         assert_eq!(Request::decode(&bytes), Some(open));
         assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);

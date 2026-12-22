@@ -12,7 +12,11 @@ fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
 
 /// Opens a session through node `l`, which leads, and returns its id.
 fn open(c: &mut Cluster, l: usize) -> u64 {
-    let open = Request::Open { nonce: 0 }.encode();
+    let open = Request::Open {
+        nonce: 0,
+        idle: 100,
+    }
+    .encode();
     c.nodes[l].propose(&mut c.envs[l], open).unwrap().unwrap()
 }
 

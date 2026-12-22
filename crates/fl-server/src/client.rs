@@ -5,7 +5,7 @@
 
 use crate::frame;
 use crate::server::{EXPIRED, MALFORMED, NOT_LEADER, OK};
-use fl_kv::{Command, Op, Reply, Request};
+use fl_kv::{Command, MAX_IDLE, Op, Reply, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -80,7 +80,10 @@ impl Client {
     fn open(&mut self) -> io::Result<()> {
         // The standard library's only source of randomness.
         let nonce = RandomState::new().hash_one(0);
-        let answer = self.send(&Request::Open { nonce })?;
+        let answer = self.send(&Request::Open {
+            nonce,
+            idle: MAX_IDLE,
+        })?;
         let id = answer
             .and_then(|a| a.try_into().ok())
             .ok_or_else(|| bad("bad session id"))?;

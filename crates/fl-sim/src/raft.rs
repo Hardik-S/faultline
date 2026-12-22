@@ -197,6 +197,8 @@ pub struct Run {
     pub installs: u64,
     /// Requests the clients made, all checked for linearizability.
     pub ops: u64,
+    /// Requests given up because their session had expired.
+    pub expired: u64,
     /// Requests still pending when the faults stopped, all answered since.
     pub settled: u64,
 }
@@ -329,7 +331,10 @@ fn run(
     // the only way an old-term entry gets acked on its own (Figure 8).
     let max_batch = rng.random_range(1..=64);
     let snap_every = rng.random_range(5..=40);
+    // Short, so that sessions expire while their clients still retry.
+    let idle = rng.random_range(5..=40);
     let mut installs = 0;
+    let mut expired = 0;
     let mut net = Net::new(NetFaults {
         drop: 0.05,
         duplicate: 0.05,
@@ -443,6 +448,9 @@ fn run(
                 }
                 None => {
                     client.seq += 1;
+                    if rng.random_bool(0.1) {
+                        client.session = None; // left; a new client came
+                    }
                     let key = KEYS[rng.random_range(0..KEYS.len())];
                     let value = format!("{}.{}", client.id, client.seq).into_bytes();
                     let op = match rng.random_range(0..10) {
@@ -489,6 +497,7 @@ fn run(
                 }),
                 None => Request::Open {
                     nonce: rng.random(),
+                    idle,
                 },
             };
             client.sent = request.id();
@@ -704,6 +713,7 @@ fn run(
                     // which stays pending in the history, and opens a new
                     // session for its next one.
                     Outcome::Expired if !rng.random_bool(net.faults.drop) => {
+                        expired += 1;
                         client.session = None;
                         client.waiting = None;
                         client.at = now + net.delay(&mut rng);
@@ -879,6 +889,7 @@ fn run(
         trace: trace.finish(),
         installs,
         ops: history.len() as u64,
+        expired,
         settled,
     })
 }
