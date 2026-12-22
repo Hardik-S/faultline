@@ -174,6 +174,13 @@ entry whose term differs cuts the log. Cutting on mere presence would
 let a delayed, shorter AppendEntries erase entries a newer one had added
 and the leader had already counted toward a commit.
 
+**Overlapping the syncs** (thesis §10.2.1). The leader writes new entries,
+sends them, and only then syncs, so its fsync and the followers' run side
+by side. An append claims nothing about the leader's own disk, so this is
+safe as long as the leader counts itself toward the majority only after
+its sync. If it loses power in between, the followers hold entries it
+doesn't, and they can commit them without it.
+
 **Pipelining.** `send_append` moves the follower's `next` past what it
 sends, so the next append carries only new entries. A lost append shows
 up as a failed consistency check on a later append or heartbeat, and the

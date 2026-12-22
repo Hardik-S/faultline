@@ -81,3 +81,42 @@ fn entries_acked_survive_power_loss() {
     }
     assert!((1..12).contains(&left), "both outcomes seen: {left}");
 }
+
+/// The leader sends new entries before its own sync (thesis §10.2.1), so
+/// power can fail between the two. The entries are then on the followers
+/// only, and must commit there without the old leader.
+#[test]
+fn entries_the_leader_lost_still_commit() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(1000);
+    let l = c.leader();
+    let before = c.nodes[l].commit_index();
+    // The first disk call writes the entry; the second, the sync, fails.
+    c.envs[l].disk.die_after = Some(1);
+    let r = c.nodes[l].propose(&mut c.envs[l], b"x".to_vec());
+    assert!(r.is_err(), "the sync failed, so the node is dead");
+    assert_eq!(c.nodes[l].commit_index(), before, "not counted by itself");
+    let mail = std::mem::take(&mut c.envs[l].outbox);
+    assert_eq!(mail.len(), 2, "both appends left before the sync");
+    for (to, m) in mail {
+        let to = to as usize;
+        c.nodes[to].step(&mut c.envs[to], l as u32, &m).unwrap();
+    }
+    c.isolate(l as u32);
+    c.run(2000);
+    let new = c.leaders().into_iter().find(|&i| i != l).unwrap();
+    let log = c.nodes[new].log();
+    assert_eq!(log.entries_from(before + 1, 1)[0].data, b"x");
+    assert!(c.nodes[new].commit_index() > before, "committed without it");
+}
+
+/// A leader alone is its own majority, and commits only what it synced.
+#[test]
+fn a_lone_leader_commits_only_after_its_sync() {
+    let mut c = Cluster::new(&[&[]]);
+    c.run(1000);
+    let before = c.nodes[0].commit_index();
+    c.envs[0].disk.die_after = Some(1);
+    assert!(c.nodes[0].propose(&mut c.envs[0], b"x".to_vec()).is_err());
+    assert_eq!(c.nodes[0].commit_index(), before);
+}
