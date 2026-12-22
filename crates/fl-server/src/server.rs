@@ -28,7 +28,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -193,7 +193,13 @@ fn node_loop(
     leader: &AtomicBool,
 ) -> io::Result<()> {
     let n = cfg.addrs.len() as NodeId;
-    let mut env = OsEnv::new(cfg.id, FileDisk::new(&cfg.dir)?);
+    let mut peers = HashMap::new();
+    for (p, &addr) in (0..n).zip(&cfg.addrs).filter(|&(p, _)| p != cfg.id) {
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let me = cfg.id;
+        thread::spawn(move || write_loop(me, addr, rx));
+        peers.insert(p, tx);
+    }
     let raft = node::Config {
         id: cfg.id,
         peers: (0..n).filter(|&p| p != cfg.id).collect(),
@@ -203,6 +209,7 @@ fn node_loop(
         heartbeat: 50 * MS,
         max_batch: 64,
     };
+    let mut env = OsEnv::new(cfg.id, FileDisk::new(&cfg.dir)?, peers);
     let mut node = Node::open(raft, &mut env)?;
     let mut replica = Replica::default();
     let mut clients: HashMap<u64, TcpStream> = HashMap::new();
@@ -212,21 +219,6 @@ fn node_loop(
     let mut reads: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
     // Confirmed reads `(id, index)` waiting for the replica to reach `index`.
     let mut ready: Vec<(u64, u64)> = Vec::new();
-    // One bounded queue per peer: when a peer can't keep up, its messages
-    // are dropped here instead of piling up.
-    let peers: Vec<Option<SyncSender<Vec<u8>>>> = cfg
-        .addrs
-        .iter()
-        .enumerate()
-        .map(|(p, &addr)| {
-            (p as NodeId != cfg.id).then(|| {
-                let (tx, rx) = mpsc::sync_channel(1024);
-                let me = cfg.id;
-                thread::spawn(move || write_loop(me, addr, rx));
-                tx
-            })
-        })
-        .collect();
 
     while !stop.load(Ordering::Relaxed) {
         let wait = node.deadline().saturating_sub(env.now()).min(10 * MS);
@@ -281,13 +273,6 @@ fn node_loop(
             }
         }
         node.tick(&mut env)?;
-        for (to, msg) in env.outbox.drain(..) {
-            if let Some(Some(tx)) = peers.get(to as usize)
-                && let Err(TrySendError::Disconnected(_)) = tx.try_send(msg)
-            {
-                return Err(io::Error::other("peer writer died"));
-            }
-        }
         for a in replica.apply(&node)? {
             if let (Some(reply), Some(conn)) = (a.reply, writes.remove(&(a.cmd.client, a.cmd.seq)))
             {

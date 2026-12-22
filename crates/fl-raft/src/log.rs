@@ -149,7 +149,22 @@ impl Log {
         &self.entries[start..end]
     }
 
-    /// Puts `entries` at `prev + 1, prev + 2, ...` and syncs. The caller has
+    /// `write`, then `sync`: the entries are durable when it returns.
+    pub fn append(&mut self, disk: &mut dyn Disk, prev: u64, entries: &[Entry]) -> io::Result<()> {
+        if self.write(disk, prev, entries)? {
+            self.sync(disk)?;
+        }
+        Ok(())
+    }
+
+    /// Makes every entry written so far durable.
+    pub fn sync(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        self.wal.sync(disk)
+    }
+
+    /// Puts `entries` at `prev + 1, prev + 2, ...`, not yet synced, and
+    /// returns whether that wrote anything. Until `sync` returns, a crash may
+    /// take them back: this node must not count or ack them. The caller has
     /// checked that the log holds `prev`, or that `prev` is below the base.
     ///
     /// An entry already present with the same term is the same entry (Log
@@ -158,11 +173,11 @@ impl Log {
     /// presence would let a delayed, shorter AppendEntries erase entries a
     /// newer one had added and the leader had counted toward a commit.
     /// Entries at or below the base are committed, so they match too.
-    pub fn append(&mut self, disk: &mut dyn Disk, prev: u64, entries: &[Entry]) -> io::Result<()> {
+    pub fn write(&mut self, disk: &mut dyn Disk, prev: u64, entries: &[Entry]) -> io::Result<bool> {
         assert!(prev <= self.last_index(), "log has no entry at {prev}");
         let skip = self.base.saturating_sub(prev);
         let Some(entries) = entries.get(skip as usize..) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut index = prev + skip;
         let mut new = entries;
@@ -174,7 +189,7 @@ impl Log {
             new = rest;
         }
         if new.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.entries.truncate((index - self.base) as usize);
         for e in new {
@@ -182,7 +197,7 @@ impl Log {
             self.wal.append(disk, &encode(index, e.term, &e.data))?;
             self.entries.push(e.clone());
         }
-        self.wal.sync(disk)
+        Ok(true)
     }
 
     /// Drops every entry up to `index`, which a snapshot taken at `index`,

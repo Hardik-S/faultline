@@ -5,7 +5,8 @@
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
 //! term, vote (see `stable`) and log (see `log`) before sending anything that
-//! depends on them.
+//! depends on them. If a disk call fails, the node is dead: drop it, and
+//! reopen it from its disk.
 
 use crate::log::{Entry, Log};
 use crate::snapshot::{Snapshot, Snapshots};
@@ -258,10 +259,15 @@ impl Node {
         let term = self.term();
         let entries: Vec<Entry> = batch.into_iter().map(|data| Entry { term, data }).collect();
         self.log
-            .append(env.disk(), self.log.last_index(), &entries)?;
+            .write(env.disk(), self.log.last_index(), &entries)?;
         for p in self.cfg.peers.clone() {
             self.send_append(env, p);
         }
+        // Only now, so the followers sync while we do (thesis §10.2.1). An
+        // append claims nothing about our own disk: if we lose power here,
+        // the followers hold entries we don't, as after any short log. We
+        // count ourselves (`advance_commit`) only once the sync returned.
+        self.log.sync(env.disk())?;
         // A one-node cluster commits on its own write.
         self.advance_commit();
         Ok(Some(self.log.last_index()))
@@ -679,7 +685,7 @@ impl Node {
     /// Commits the highest index a majority holds, if it is from our term.
     fn advance_commit(&mut self) {
         let mut matched: Vec<u64> = self.progress.values().map(|p| p.matched).collect();
-        matched.push(self.log.last_index()); // our own log is synced
+        matched.push(self.log.last_index()); // synced: every caller did so first
         matched.sort_unstable_by(|a, b| b.cmp(a));
         let majority = matched[matched.len() / 2];
         // §5.4.2 (Figure 8): an old-term entry on a majority can still be

@@ -118,6 +118,16 @@ struct Slot {
     ready: Vec<(u64, u64)>,
 }
 
+impl Slot {
+    /// Power loss: the node is gone, its disk keeps what it synced plus a
+    /// torn tail, and it restarts within a second.
+    fn lose_power(&mut self, now: Nanos, rng: &mut ChaCha8Rng) {
+        self.node = None;
+        self.disk.crash(rng);
+        self.restart_at = now + rng.random_range(MS..1_000 * MS);
+    }
+}
+
 /// A simulated client: one request at a time, retried with the same `seq`
 /// until some node answers it. Its link to the cluster loses requests and
 /// replies at the network's drop rate (and stops when the network heals).
@@ -208,7 +218,9 @@ fn config(id: NodeId, n: u32, max_batch: usize) -> Config {
 
 /// Runs an `n`-node cluster for 20 simulated seconds on a lossy network (5%
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
-/// random node on 1% of events for up to a second. Each seed draws an
+/// random node on 1% of events for up to a second: half the time at once,
+/// between two calls into it, and half the time inside a later call, at one
+/// of its next 16 disk operations. Each seed draws an
 /// AppendEntries batch size from 1 to 64. On a fifth of crashes, if no disk
 /// has rotted yet this run, one bit of the victim's synced data flips before
 /// it restarts (D7): the node must refuse to open it, and it then stays down,
@@ -357,6 +369,9 @@ fn run(
             net.heal();
             net.faults.drop = 0.0;
             net.faults.duplicate = 0.0;
+            for s in &mut slots {
+                s.disk.die_after = None;
+            }
             settled = clients.iter().filter(|c| c.waiting.is_some()).count() as u64;
             ("heal", now).hash(&mut trace);
         }
@@ -547,7 +562,15 @@ fn run(
             ("tick", now, due).hash(&mut trace);
             (due as NodeId, r, env.outbox)
         };
-        result.map_err(|e| fail(now, format!("node {id}: {e}")))?;
+        match result {
+            // Power went out inside this call. What it had sent by then is
+            // on the network all the same.
+            Err(_) if slots[id as usize].disk.is_dead() => {
+                slots[id as usize].lose_power(now, &mut rng);
+                ("power", now, id).hash(&mut trace);
+            }
+            r => r.map_err(|e| fail(now, format!("node {id}: {e}")))?,
+        }
         for (to, payload) in outbox {
             net.send(
                 &mut rng,
@@ -645,8 +668,14 @@ fn run(
                 } else {
                     slot.replica.kv.snapshot()
                 };
-                node.take_snapshot(&mut env, applied, data)
-                    .map_err(|e| fail(now, format!("node {id}: {e}")))?;
+                match node.take_snapshot(&mut env, applied, data) {
+                    Err(_) if slot.disk.is_dead() => {
+                        slot.lose_power(now, &mut rng);
+                        ("power", now, id).hash(&mut trace);
+                        continue;
+                    }
+                    r => r.map_err(|e| fail(now, format!("node {id}: {e}")))?,
+                }
                 slot.snap_index = applied;
                 ("snapshot", now, id, applied).hash(&mut trace);
             }
@@ -674,9 +703,19 @@ fn run(
         if !healed && rng.random_bool(0.01) && room(log) {
             let v = rng.random_range(0..n);
             let victim = &mut slots[v as usize];
-            if victim.node.take().is_some() {
-                victim.disk.crash(&mut rng);
-                victim.restart_at = now + rng.random_range(MS..1_000 * MS);
+            if victim.node.is_some() && rng.random_bool(0.5) {
+                // Not now, but inside a later call: at one of its next disk
+                // operations, with some of the call's work done and some of
+                // its messages sent. A snapshot takes 14, an append 3.
+                let calls = rng.random_range(0..16);
+                victim.disk.die_after = Some(calls);
+                ("arm", now, v, calls).hash(&mut trace);
+                log.push(format!(
+                    "t={}ms node {v} will lose power after {calls} more disk calls",
+                    now / MS
+                ));
+            } else if victim.node.is_some() {
+                victim.lose_power(now, &mut rng);
                 ("crash", now).hash(&mut trace);
                 let back = victim.restart_at / MS;
                 log.push(format!(

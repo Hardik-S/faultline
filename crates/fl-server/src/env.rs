@@ -1,5 +1,5 @@
 //! `Env` on the real machine: files in a directory, the OS monotonic clock,
-//! and an outbox the node loop drains onto TCP.
+//! and one queue per peer that a writer thread drains onto TCP.
 
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use rand_chacha::ChaCha8Rng;
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// One file per name under `dir`, kept open.
@@ -70,7 +71,8 @@ pub struct OsEnv {
     start: Instant,
     rng: ChaCha8Rng,
     pub disk: FileDisk,
-    pub outbox: Vec<(NodeId, Vec<u8>)>,
+    /// Where messages to each peer go, by its id.
+    pub peers: HashMap<NodeId, SyncSender<Vec<u8>>>,
 }
 
 impl OsEnv {
@@ -78,7 +80,7 @@ impl OsEnv {
     /// the node's id keeps two nodes started together from drawing the same
     /// timeouts and splitting every vote. In the simulator a seed replays a
     /// run; here nothing needs replaying.
-    pub fn new(id: NodeId, disk: FileDisk) -> OsEnv {
+    pub fn new(id: NodeId, disk: FileDisk, peers: HashMap<NodeId, SyncSender<Vec<u8>>>) -> OsEnv {
         let clock = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
@@ -86,7 +88,7 @@ impl OsEnv {
             start: Instant::now(),
             rng: ChaCha8Rng::seed_from_u64(clock ^ u64::from(id).rotate_left(32)),
             disk,
-            outbox: Vec::new(),
+            peers,
         }
     }
 }
@@ -101,8 +103,16 @@ impl Env for OsEnv {
     fn disk(&mut self) -> &mut dyn Disk {
         &mut self.disk
     }
+    /// Hands `msg` to the peer's writer at once, not when the node returns:
+    /// a leader sends before it syncs so that its followers can sync at the
+    /// same time. The queues are bounded, and a message to a peer that can't
+    /// keep up is dropped here instead of piling up.
     fn send(&mut self, to: NodeId, msg: Vec<u8>) {
-        self.outbox.push((to, msg));
+        if let Some(tx) = self.peers.get(&to)
+            && let Err(TrySendError::Disconnected(_)) = tx.try_send(msg)
+        {
+            panic!("the writer for peer {to} died");
+        }
     }
 }
 
@@ -117,6 +127,21 @@ pub(crate) fn temp_dir(name: &str) -> PathBuf {
 mod tests {
     use super::*;
     use fl_storage::wal::Wal;
+    use std::sync::mpsc;
+
+    /// A message is with the writer as soon as `send` returns, and a full
+    /// queue drops what comes next instead of blocking the node.
+    #[test]
+    fn send_queues_at_once_and_never_blocks() {
+        let dir = temp_dir("send");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let disk = FileDisk::new(&dir).unwrap();
+        let mut env = OsEnv::new(0, disk, HashMap::from([(1, tx)]));
+        env.send(1, b"a".to_vec());
+        env.send(1, b"b".to_vec());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [b"a".to_vec()]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn file_disk_keeps_the_disk_contract() {
