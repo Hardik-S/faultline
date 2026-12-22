@@ -434,8 +434,10 @@ fn run(
             let index = match client.waiting {
                 Some((index, _)) => {
                     if client.sent != (0, 0) {
-                        // Timed out, or told "not the leader": retry elsewhere.
-                        client.leader = rng.random_range(0..n);
+                        // Timed out, or told "not the leader": try the next
+                        // node, as fl-server's client does. A random one can
+                        // miss a healthy leader for all of `SETTLE`.
+                        client.leader = (client.leader + 1) % n;
                         if faults.retry_with_new_seq {
                             client.seq += 1;
                         }
