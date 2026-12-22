@@ -218,14 +218,10 @@ enough to matter.
 ### Snapshots and log compaction (§7)
 
 - **What a snapshot holds:** the KV data *and* the session table
-  (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
-  forgets which requests it applied, and a retry arriving later is
-  applied twice. With `--snapshot-without-sessions` that happens on 275
-  of 2,000 seeds at 3 nodes and 128 at 5. A retry must land on a node
-  that loaded such a snapshot covering the retry's first attempt; lost
-  answers on client links make that common (it was 16 and 51 before
-  client links lost anything), and it is exactly the bug D6 exists to
-  prevent.
+  (`Kv::snapshot`). A node that loads a snapshot without the sessions
+  refuses, as expired, writes that the other replicas apply (§4), so its
+  data falls behind theirs. Once it leads, gets return old values:
+  `--snapshot-without-sessions` fails on 254 of 300 seeds at 3 nodes.
 - **Durability:** the latest snapshot is the last intact record of a
   WAL-framed file, so a crash mid-save keeps the old one. Each save first
   switches to a second file (`fl_raft::latest`): it copies the current
@@ -382,7 +378,7 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | `--lying-fsync` | forgotten votes and log entries | 295 / 300 seeds |
 | `--stale-reads` | reads without ReadIndex | 174 / 300 |
 | `--retry-new-seq` | retries the session table can't see | 255 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 275 / 2,000 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 254 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 

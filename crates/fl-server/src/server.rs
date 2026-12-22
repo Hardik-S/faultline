@@ -11,7 +11,8 @@
 //! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
 //!   session is open (`id: u64 LE`);
 //! - `1`: this node doesn't lead (or can't serve reads yet): try another;
-//! - `2`: the request didn't decode.
+//! - `2`: the request didn't decode;
+//! - `3`: the command's session doesn't exist, so it was not applied.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
 //! request that loses its leader midway gets no answer, and the client
@@ -56,6 +57,7 @@ enum Event {
 pub const OK: u8 = 0;
 pub const NOT_LEADER: u8 = 1;
 pub const MALFORMED: u8 = 2;
+pub const EXPIRED: u8 = 3;
 
 /// A running node. Dropping it doesn't stop it; `stop` does.
 pub struct Handle {
@@ -281,6 +283,7 @@ fn node_loop(
             match a.outcome {
                 Outcome::Reply(reply) => answer_client(&mut clients, conn, &ok(&reply.encode())),
                 Outcome::Opened(id) => answer_client(&mut clients, conn, &ok(&id.to_le_bytes())),
+                Outcome::Expired => answer_client(&mut clients, conn, &[EXPIRED]),
                 Outcome::Stale => {}
             }
         }
@@ -368,6 +371,22 @@ mod tests {
         let l = wait_for_one_leader(&nodes);
         nodes.remove(l).stop().unwrap();
         wait_for_one_leader(&nodes);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// A client whose session the cluster doesn't know opens another and
+    /// writes under that, if it knows the refused attempt was the only one.
+    #[test]
+    fn a_client_replaces_an_expired_session() {
+        let nodes = cluster("expired", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(addrs);
+        c.put(b"k", b"1").unwrap();
+        c.session = u64::MAX;
+        c.put(b"k", b"2").unwrap();
+        assert_eq!(c.get(b"k").unwrap(), Some(b"2".to_vec()));
         for node in nodes {
             node.stop().unwrap();
         }

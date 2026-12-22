@@ -178,8 +178,8 @@ pub struct Faults {
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
     /// Snapshots keep the data but not the session table, so a node that
-    /// loads one forgets which requests it applied, and a retry arriving
-    /// after that is applied again (what `Kv::snapshot` documents).
+    /// loads one refuses, as expired, writes the other replicas apply (what
+    /// `Kv::snapshot` documents).
     pub snapshot_without_sessions: bool,
     /// A client never times out: it waits for the node it asked, however
     /// long, so a request sent to a node that then crashes, pauses past its
@@ -699,7 +699,16 @@ fn run(
                         client.sent = (0, 0);
                         client.at = now + net.delay(&mut rng);
                     }
-                    Outcome::Opened(_) | Outcome::Stale => {}
+                    // Refused, but an earlier attempt may have been applied,
+                    // and the client can't tell. It gives the request up,
+                    // which stays pending in the history, and opens a new
+                    // session for its next one.
+                    Outcome::Expired if !rng.random_bool(net.faults.drop) => {
+                        client.session = None;
+                        client.waiting = None;
+                        client.at = now + net.delay(&mut rng);
+                    }
+                    Outcome::Opened(_) | Outcome::Expired | Outcome::Stale => {}
                 }
             }
 

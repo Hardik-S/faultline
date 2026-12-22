@@ -85,12 +85,9 @@ fn reads_without_read_index_are_not_linearizable() {
 }
 
 /// And for snapshots: one that drops the session table makes a node that
-/// loads it forget which requests it applied, so a retry arriving after
-/// that is applied twice. A retry has to land on a node that loaded such
-/// a snapshot covering its first attempt, which lost replies make common:
-/// a write that committed but whose answer was lost is exactly what gets
-/// retried (275 of 2,000 seeds fail at 3 nodes; 16 when replies were never
-/// lost). 11 of the 100 scanned here fail.
+/// loads it refuse writes the other replicas apply, so its data falls
+/// behind theirs, and once it leads, gets return old values (254 of 300
+/// seeds fail at 3 nodes).
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
     let faults = Faults {

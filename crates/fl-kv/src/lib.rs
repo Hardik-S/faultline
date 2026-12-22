@@ -65,6 +65,9 @@ pub enum Outcome {
     /// A late duplicate of a command its client has moved on from: not
     /// applied, and nobody waits for it.
     Stale,
+    /// The command's session doesn't exist, so it was not applied. An
+    /// earlier attempt may have been, back when the session did.
+    Expired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,15 +109,17 @@ impl Kv {
     }
 
     /// Applies `cmd` once. A retry of the client's latest `seq` returns the
-    /// saved reply.
+    /// saved reply. A command from an unknown session is refused: it could be
+    /// a retry of one applied before the session was dropped.
     fn command(&mut self, cmd: &Command) -> Outcome {
-        if let Some(Session { seq, reply }) = self.sessions.get(&cmd.client) {
-            if cmd.seq < *seq {
-                return Outcome::Stale;
-            }
-            if let (true, Some(reply)) = (cmd.seq == *seq, reply) {
-                return Outcome::Reply(reply.clone());
-            }
+        let Some(session) = self.sessions.get_mut(&cmd.client) else {
+            return Outcome::Expired;
+        };
+        if cmd.seq < session.seq {
+            return Outcome::Stale;
+        }
+        if let (true, Some(reply)) = (cmd.seq == session.seq, &session.reply) {
+            return Outcome::Reply(reply.clone());
         }
         let reply = match &cmd.op {
             Op::Get(k) => Reply::Value(self.data.get(k).cloned()),
@@ -137,11 +142,8 @@ impl Kv {
                 Reply::Cas(matched)
             }
         };
-        let session = Session {
-            seq: cmd.seq,
-            reply: Some(reply.clone()),
-        };
-        self.sessions.insert(cmd.client, session);
+        session.seq = cmd.seq;
+        session.reply = Some(reply.clone());
         Outcome::Reply(reply)
     }
 
@@ -150,8 +152,8 @@ impl Kv {
     }
 
     /// The whole state, for a Raft snapshot (D5): the data *and* the session
-    /// table. A snapshot without the sessions would forget which requests
-    /// were applied, and a retry arriving after it would be applied twice.
+    /// table. A node that loaded a snapshot without the sessions would refuse
+    /// commands every other replica applies, and its data would diverge.
     ///
     /// Format: `version: u8 = 2 | count: u32 LE | (key, value)*` then
     /// `count: u32 LE | (client: u64 LE, seq: u64 LE, reply)*`, with byte
@@ -458,6 +460,15 @@ mod tests {
         kv.apply(0, &request)
     }
 
+    /// An empty store with sessions 1 to 5 open.
+    fn sessions() -> Kv {
+        let mut kv = Kv::default();
+        for index in 1..=5 {
+            kv.apply(index, &Request::Open { nonce: 0 });
+        }
+        kv
+    }
+
     const DONE: Outcome = Outcome::Reply(Reply::Done);
 
     fn put(k: &str, v: &str) -> Op {
@@ -468,11 +479,20 @@ mod tests {
     /// The retry must not bring back client 1's value.
     #[test]
     fn retried_put_is_applied_once() {
-        let mut kv = Kv::default();
+        let mut kv = sessions();
         assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), DONE);
         assert_eq!(apply(&mut kv, cmd(2, 1, put("x", "b"))), DONE);
         assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), DONE);
         assert_eq!(kv.get(b"x"), Some(&b"b"[..]));
+    }
+
+    /// A command under a session nobody opened is refused and changes
+    /// nothing: it might be a retry the table no longer knows.
+    #[test]
+    fn an_unknown_session_is_refused() {
+        let mut kv = sessions();
+        assert_eq!(apply(&mut kv, cmd(6, 1, put("x", "a"))), Outcome::Expired);
+        assert_eq!(kv, sessions());
     }
 
     /// Every open, a retried one included, gets a session of its own: the
@@ -495,7 +515,7 @@ mod tests {
     /// re-running it now would fail.
     #[test]
     fn retried_cas_returns_its_first_answer() {
-        let mut kv = Kv::default();
+        let mut kv = sessions();
         let create = Op::Cas {
             key: "x".into(),
             expect: None,
@@ -529,7 +549,7 @@ mod tests {
     /// it must change nothing.
     #[test]
     fn late_duplicate_changes_nothing() {
-        let mut kv = Kv::default();
+        let mut kv = sessions();
         apply(&mut kv, cmd(1, 1, put("x", "a")));
         apply(&mut kv, cmd(1, 2, Op::Delete("x".into())));
         assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), Outcome::Stale);
@@ -542,10 +562,10 @@ mod tests {
 
     /// A restored state answers like the original, retries included: a
     /// put retried after the snapshot gets its saved reply and changes
-    /// nothing, where a state restored without sessions would apply it.
+    /// nothing, where a state restored without sessions would refuse it.
     #[test]
     fn snapshot_keeps_data_and_sessions() {
-        let mut kv = Kv::default();
+        let mut kv = sessions();
         apply(&mut kv, cmd(1, 1, put("x", "a")));
         apply(&mut kv, cmd(2, 1, put("x", "b")));
         apply(&mut kv, cmd(3, 4, Op::Get("x".into())));
