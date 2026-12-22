@@ -89,8 +89,8 @@ fn reads_without_read_index_are_not_linearizable() {
 /// that is applied twice. A retry has to land on a node that loaded such
 /// a snapshot covering its first attempt, which lost replies make common:
 /// a write that committed but whose answer was lost is exactly what gets
-/// retried (150 of 2,000 seeds fail at 3 nodes; 16 when replies were never
-/// lost). 5 of the 100 scanned here fail.
+/// retried (275 of 2,000 seeds fail at 3 nodes; 16 when replies were never
+/// lost). 11 of the 100 scanned here fail.
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
     let faults = Faults {

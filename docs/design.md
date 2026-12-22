@@ -202,7 +202,7 @@ since until then its commit index may be behind what an earlier leader
 committed.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 297 of 300 seeds then fail linearizability.
+replica, and 174 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -220,7 +220,7 @@ enough to matter.
 - **What a snapshot holds:** the KV data *and* the session table
   (`Kv::snapshot`). Without the sessions, a node that loads a snapshot
   forgets which requests it applied, and a retry arriving later is
-  applied twice. With `--snapshot-without-sessions` that happens on 150
+  applied twice. With `--snapshot-without-sessions` that happens on 275
   of 2,000 seeds at 3 nodes and 128 at 5. A retry must land on a node
   that loaded such a snapshot covering the retry's first attempt; lost
   answers on client links make that common (it was 16 and 51 before
@@ -292,16 +292,17 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   arrives during a pause is queued and handled in one burst on resume,
   much of it stale.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
-  with a 300 ms timeout and retries elsewhere.
+  with a 300 ms timeout and retries elsewhere. A client stays with the node
+  that last answered it. That makes about 180 ops per run at 3 nodes.
 
-Client links share the network's faults: requests and answers are lost at
-its drop rate, and answers arrive after one of its delays. A lost answer
-to a write that committed is the case D6's session table exists for, and
-lost answers made it common: sessionless snapshots went from failing 16
-of 2,000 seeds to 150. One honest gap, marked `ponytail:` in
-`fl-sim/src/raft.rs`: a request that gets through reaches the node at
-once, because a late request would look like one invoked earlier, which
-the history can't record.
+Client links share the network's faults. Requests cross the same `Net` as
+the nodes' messages, so they are lost, late, duplicated, and queued for a
+paused node. Answers, "not the leader" included, are lost at the same rate
+and arrive after one of its delays. So a node may be handed a request twice,
+or long after the client got its answer elsewhere and moved on, and a lost
+answer to a write that committed makes the client retry it. These are the
+cases D6's session table exists for. Partitions cut nodes off from each
+other, not clients from nodes.
 
 ### Shrinking a failing seed (D7)
 
@@ -378,10 +379,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 300 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 280 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 230 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 150 / 2,000 |
+| `--lying-fsync` | forgotten votes and log entries | 295 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 174 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 255 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 275 / 2,000 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 

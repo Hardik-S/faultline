@@ -7,6 +7,8 @@
   to 2.4 ms.
 - The Raft campaign cuts a node's power in the middle of a call into it,
   at any disk operation, and keeps what it had already sent.
+- Simulated client requests cross the lossy network too, so nodes get them
+  late and twice (#26).
 
 ## 0.1.0 (2026-12-22)
 
