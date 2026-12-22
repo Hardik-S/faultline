@@ -1,10 +1,13 @@
 //! The key-value state machine (D1, D6): what a committed Raft entry means.
 //!
-//! Every command carries `(client, seq)`. A client has one request in flight
-//! and numbers them 1, 2, 3, and so on, retrying the same `seq` until it gets
-//! an answer. The session table keeps each client's last `seq` and reply, so
-//! a retry that finds its first attempt already applied gets that reply back
-//! instead of being applied twice (D6).
+//! A client first opens a session, itself a log entry, whose index becomes
+//! the session's id: unique, and never used again (Ongaro's thesis, §6.3).
+//! Every command then carries `(client, seq)`, the session and a number. A
+//! client has one request in flight and numbers them 1, 2, 3, and so on,
+//! retrying the same `seq` until it gets an answer. The session table keeps
+//! each client's last `seq` and reply, so a retry that finds its first
+//! attempt already applied gets that reply back instead of being applied
+//! twice (D6).
 
 use fl_raft::node::Node;
 use std::collections::BTreeMap;
@@ -34,9 +37,34 @@ impl Op {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
+    /// The client's session.
     pub client: u64,
     pub seq: u64,
     pub op: Op,
+}
+
+/// What a client asks for, and what a log entry holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Opens a session. The client picks `nonce` at random, only to
+    /// recognise the answer. A retry opens another session, which goes
+    /// unused.
+    Open {
+        nonce: u64,
+    },
+    Command(Command),
+}
+
+/// What came of a request once applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The session is open, under this id.
+    Opened(u64),
+    /// The command was applied, now or by an earlier attempt.
+    Reply(Reply),
+    /// A late duplicate of a command its client has moved on from: not
+    /// applied, and nobody waits for it.
+    Stale,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,26 +77,43 @@ pub enum Reply {
     Cas(bool),
 }
 
+/// One client's last command: its `seq` (0 before the first one) and reply.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Session {
+    seq: u64,
+    reply: Option<Reply>,
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Kv {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     // ponytail: one entry per client, kept forever. Fine for a bounded set of
     // clients; expire idle sessions (by log index, so every replica agrees)
     // once clients come and go.
-    sessions: BTreeMap<u64, (u64, Reply)>,
+    sessions: BTreeMap<u64, Session>,
 }
 
 impl Kv {
-    /// Applies `cmd` once. A retry of the client's latest `seq` returns the
-    /// saved reply; an older `seq` is a late duplicate nobody waits for, and
-    /// gets `None`.
-    pub fn apply(&mut self, cmd: &Command) -> Option<Reply> {
-        if let Some((last, reply)) = self.sessions.get(&cmd.client) {
-            if cmd.seq == *last {
-                return Some(reply.clone());
+    /// Applies the request at log index `index`.
+    pub fn apply(&mut self, index: u64, request: &Request) -> Outcome {
+        match request {
+            Request::Open { .. } => {
+                self.sessions.insert(index, Session::default());
+                Outcome::Opened(index)
             }
-            if cmd.seq < *last {
-                return None;
+            Request::Command(cmd) => self.command(cmd),
+        }
+    }
+
+    /// Applies `cmd` once. A retry of the client's latest `seq` returns the
+    /// saved reply.
+    fn command(&mut self, cmd: &Command) -> Outcome {
+        if let Some(Session { seq, reply }) = self.sessions.get(&cmd.client) {
+            if cmd.seq < *seq {
+                return Outcome::Stale;
+            }
+            if let (true, Some(reply)) = (cmd.seq == *seq, reply) {
+                return Outcome::Reply(reply.clone());
             }
         }
         let reply = match &cmd.op {
@@ -92,8 +137,12 @@ impl Kv {
                 Reply::Cas(matched)
             }
         };
-        self.sessions.insert(cmd.client, (cmd.seq, reply.clone()));
-        Some(reply)
+        let session = Session {
+            seq: cmd.seq,
+            reply: Some(reply.clone()),
+        };
+        self.sessions.insert(cmd.client, session);
+        Outcome::Reply(reply)
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -104,10 +153,10 @@ impl Kv {
     /// table. A snapshot without the sessions would forget which requests
     /// were applied, and a retry arriving after it would be applied twice.
     ///
-    /// Format: `version: u8 = 1 | count: u32 LE | (key, value)*` then
+    /// Format: `version: u8 = 2 | count: u32 LE | (key, value)*` then
     /// `count: u32 LE | (client: u64 LE, seq: u64 LE, reply)*`, with byte
-    /// strings as in commands and a reply as `0` + optional value, `1`, or
-    /// `2` + `0 | 1`.
+    /// strings as in commands and a reply as `0` + optional value, `1`,
+    /// `2` + `0 | 1`, or `3` for none yet.
     pub fn snapshot(&self) -> Vec<u8> {
         let mut out = vec![VERSION];
         out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
@@ -116,10 +165,13 @@ impl Kv {
             put_bytes(&mut out, v);
         }
         out.extend_from_slice(&(self.sessions.len() as u32).to_le_bytes());
-        for (client, (seq, reply)) in &self.sessions {
+        for (client, Session { seq, reply }) in &self.sessions {
             out.extend_from_slice(&client.to_le_bytes());
             out.extend_from_slice(&seq.to_le_bytes());
-            reply.put(&mut out);
+            match reply {
+                Some(reply) => reply.put(&mut out),
+                None => out.push(NO_REPLY),
+            }
         }
         out
     }
@@ -148,12 +200,20 @@ impl Kv {
         for _ in 0..r.u32()? {
             let client = r.u64()?;
             let seq = r.u64()?;
-            let reply = Reply::read(&mut r)?;
-            kv.sessions.insert(client, (seq, reply));
+            let reply = if r.0.first() == Some(&NO_REPLY) {
+                r.take(1)?;
+                None
+            } else {
+                Some(Reply::read(&mut r)?)
+            };
+            kv.sessions.insert(client, Session { seq, reply });
         }
         r.0.is_empty().then_some(kv)
     }
 }
+
+/// Where a session in a snapshot has no reply yet. Not a reply's tag.
+const NO_REPLY: u8 = 3;
 
 // A reply as `0` + optional value, `1`, or `2` + `0 | 1`: the same bytes
 // inside a snapshot's session table and, on their own, on the wire to a
@@ -197,13 +257,12 @@ impl Reply {
     }
 }
 
-/// One command applied, at its log index. `reply` is `None` for a late
-/// duplicate (see `Kv::apply`).
+/// One request applied, at its log index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Applied {
     pub index: u64,
-    pub cmd: Command,
-    pub reply: Option<Reply>,
+    pub request: Request,
+    pub outcome: Outcome,
 }
 
 /// A node's state machine: applies its committed entries in log order,
@@ -245,46 +304,63 @@ impl Replica {
             }
             // Only a Replica proposes, so a committed entry that doesn't
             // decode was corrupted, and guessing would fork the replicas.
-            let cmd = Command::decode(&entry.data).ok_or_else(|| {
+            let request = Request::decode(&entry.data).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("committed entry {index} is not a command"),
+                    format!("committed entry {index} is not a request"),
                 )
             })?;
-            let reply = self.kv.apply(&cmd);
-            out.push(Applied { index, cmd, reply });
+            let outcome = self.kv.apply(index, &request);
+            out.push(Applied {
+                index,
+                request,
+                outcome,
+            });
         }
         Ok(out)
     }
 }
 
-// Wire format, in a Raft entry's data: `version: u8 = 1 | client: u64 LE |
-// seq: u64 LE | tag: u8`, then the op's byte strings, each `len: u32 LE |
-// bytes`, and an optional one as `0`, or `1` and the string.
-const VERSION: u8 = 1;
+// Wire format, in a Raft entry's data: `version: u8 = 2 | tag: u8`, then
+// for `Open` (tag 4) `nonce: u64 LE`, and for a command `client: u64 LE |
+// seq: u64 LE` and the op's byte strings, each `len: u32 LE | bytes`, and
+// an optional one as `0`, or `1` and the string. Version 1 had no sessions
+// to open: its logs and snapshots are refused, not misread.
+const VERSION: u8 = 2;
 
-impl Command {
+impl Request {
+    /// Names the request while it is in flight: a command's `(client, seq)`,
+    /// or an open's nonce with seq 0, which no command has.
+    pub fn id(&self) -> (u64, u64) {
+        match self {
+            Request::Open { nonce } => (*nonce, 0),
+            Request::Command(cmd) => (cmd.client, cmd.seq),
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![VERSION];
-        out.extend_from_slice(&self.client.to_le_bytes());
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        match &self.op {
-            Op::Get(k) => {
-                out.push(0);
-                put_bytes(&mut out, k);
+        let Command { client, seq, op } = match self {
+            Request::Open { nonce } => {
+                let mut out = vec![VERSION, 4];
+                out.extend_from_slice(&nonce.to_le_bytes());
+                return out;
             }
-            Op::Put(k, v) => {
-                out.push(1);
-                put_bytes(&mut out, k);
-                put_bytes(&mut out, v);
-            }
-            Op::Delete(k) => {
-                out.push(2);
-                put_bytes(&mut out, k);
-            }
-            Op::Cas { key, expect, new } => {
-                out.push(3);
-                put_bytes(&mut out, key);
+            Request::Command(cmd) => cmd,
+        };
+        let tag = match op {
+            Op::Get(_) => 0,
+            Op::Put(..) => 1,
+            Op::Delete(_) => 2,
+            Op::Cas { .. } => 3,
+        };
+        let mut out = vec![VERSION, tag];
+        out.extend_from_slice(&client.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        put_bytes(&mut out, op.key());
+        match op {
+            Op::Get(_) | Op::Delete(_) => {}
+            Op::Put(_, v) => put_bytes(&mut out, v),
+            Op::Cas { expect, new, .. } => {
                 put_opt(&mut out, expect);
                 put_opt(&mut out, new);
             }
@@ -292,26 +368,34 @@ impl Command {
         out
     }
 
-    /// `None` for anything that isn't exactly one well-formed command.
-    pub fn decode(buf: &[u8]) -> Option<Command> {
+    /// `None` for anything that isn't exactly one well-formed request.
+    pub fn decode(buf: &[u8]) -> Option<Request> {
         let mut r = Reader(buf);
         if r.take(1)? != [VERSION] {
             return None;
         }
-        let client = r.u64()?;
-        let seq = r.u64()?;
-        let op = match r.take(1)?[0] {
-            0 => Op::Get(r.bytes()?),
-            1 => Op::Put(r.bytes()?, r.bytes()?),
-            2 => Op::Delete(r.bytes()?),
-            3 => Op::Cas {
-                key: r.bytes()?,
-                expect: r.opt()?,
-                new: r.opt()?,
-            },
-            _ => return None,
+        let tag = r.take(1)?[0];
+        let request = if tag == 4 {
+            Request::Open { nonce: r.u64()? }
+        } else {
+            let (client, seq, key) = (r.u64()?, r.u64()?, r.bytes()?);
+            if seq == 0 {
+                return None; // they start at 1
+            }
+            let op = match tag {
+                0 => Op::Get(key),
+                1 => Op::Put(key, r.bytes()?),
+                2 => Op::Delete(key),
+                3 => Op::Cas {
+                    key,
+                    expect: r.opt()?,
+                    new: r.opt()?,
+                },
+                _ => return None,
+            };
+            Request::Command(Command { client, seq, op })
         };
-        r.0.is_empty().then_some(Command { client, seq, op })
+        r.0.is_empty().then_some(request)
     }
 }
 
@@ -365,9 +449,16 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
-    fn cmd(client: u64, seq: u64, op: Op) -> Command {
-        Command { client, seq, op }
+    fn cmd(client: u64, seq: u64, op: Op) -> Request {
+        Request::Command(Command { client, seq, op })
     }
+
+    /// Applies `request`, at an index only `Open` cares about.
+    fn apply(kv: &mut Kv, request: Request) -> Outcome {
+        kv.apply(0, &request)
+    }
+
+    const DONE: Outcome = Outcome::Reply(Reply::Done);
 
     fn put(k: &str, v: &str) -> Op {
         Op::Put(k.into(), v.into())
@@ -378,10 +469,26 @@ mod tests {
     #[test]
     fn retried_put_is_applied_once() {
         let mut kv = Kv::default();
-        assert_eq!(kv.apply(&cmd(1, 1, put("x", "a"))), Some(Reply::Done));
-        assert_eq!(kv.apply(&cmd(2, 1, put("x", "b"))), Some(Reply::Done));
-        assert_eq!(kv.apply(&cmd(1, 1, put("x", "a"))), Some(Reply::Done));
+        assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), DONE);
+        assert_eq!(apply(&mut kv, cmd(2, 1, put("x", "b"))), DONE);
+        assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), DONE);
         assert_eq!(kv.get(b"x"), Some(&b"b"[..]));
+    }
+
+    /// Every open, a retried one included, gets a session of its own: the
+    /// id is its place in the log.
+    #[test]
+    fn a_session_is_named_by_its_log_index() {
+        let mut kv = Kv::default();
+        let open = Request::Open { nonce: 7 };
+        assert_eq!(kv.apply(3, &open), Outcome::Opened(3));
+        assert_eq!(kv.apply(5, &open), Outcome::Opened(5));
+        assert_eq!(kv.apply(6, &cmd(5, 1, put("x", "a"))), DONE);
+        assert_eq!(kv.apply(7, &cmd(3, 1, put("x", "b"))), DONE);
+        assert_eq!(kv.get(b"x"), Some(&b"b"[..]));
+        // One of the snapshot's sessions has no reply yet.
+        kv.apply(8, &open);
+        assert_eq!(Kv::restore(&kv.snapshot()), Some(kv));
     }
 
     /// A cas that matched and wrote must say so again on retry, even though
@@ -394,15 +501,27 @@ mod tests {
             expect: None,
             new: Some("a".into()),
         };
-        assert_eq!(kv.apply(&cmd(1, 1, create.clone())), Some(Reply::Cas(true)));
-        assert_eq!(kv.apply(&cmd(1, 1, create.clone())), Some(Reply::Cas(true)));
-        assert_eq!(kv.apply(&cmd(2, 1, create)), Some(Reply::Cas(false)));
+        assert_eq!(
+            apply(&mut kv, cmd(1, 1, create.clone())),
+            Outcome::Reply(Reply::Cas(true))
+        );
+        assert_eq!(
+            apply(&mut kv, cmd(1, 1, create.clone())),
+            Outcome::Reply(Reply::Cas(true))
+        );
+        assert_eq!(
+            apply(&mut kv, cmd(2, 1, create)),
+            Outcome::Reply(Reply::Cas(false))
+        );
         let delete = Op::Cas {
             key: "x".into(),
             expect: Some("a".into()),
             new: None,
         };
-        assert_eq!(kv.apply(&cmd(2, 2, delete)), Some(Reply::Cas(true)));
+        assert_eq!(
+            apply(&mut kv, cmd(2, 2, delete)),
+            Outcome::Reply(Reply::Cas(true))
+        );
         assert_eq!(kv.get(b"x"), None);
     }
 
@@ -411,13 +530,13 @@ mod tests {
     #[test]
     fn late_duplicate_changes_nothing() {
         let mut kv = Kv::default();
-        kv.apply(&cmd(1, 1, put("x", "a")));
-        kv.apply(&cmd(1, 2, Op::Delete("x".into())));
-        assert_eq!(kv.apply(&cmd(1, 1, put("x", "a"))), None);
+        apply(&mut kv, cmd(1, 1, put("x", "a")));
+        apply(&mut kv, cmd(1, 2, Op::Delete("x".into())));
+        assert_eq!(apply(&mut kv, cmd(1, 1, put("x", "a"))), Outcome::Stale);
         assert_eq!(kv.get(b"x"), None);
         assert_eq!(
-            kv.apply(&cmd(1, 3, Op::Get("x".into()))),
-            Some(Reply::Value(None))
+            apply(&mut kv, cmd(1, 3, Op::Get("x".into()))),
+            Outcome::Reply(Reply::Value(None))
         );
     }
 
@@ -427,23 +546,26 @@ mod tests {
     #[test]
     fn snapshot_keeps_data_and_sessions() {
         let mut kv = Kv::default();
-        kv.apply(&cmd(1, 1, put("x", "a")));
-        kv.apply(&cmd(2, 1, put("x", "b")));
-        kv.apply(&cmd(3, 4, Op::Get("x".into())));
-        kv.apply(&cmd(
-            4,
-            1,
-            Op::Cas {
-                key: "y".into(),
-                expect: None,
-                new: Some(vec![0, 255]),
-            },
-        ));
-        kv.apply(&cmd(5, 2, Op::Delete("z".into())));
+        apply(&mut kv, cmd(1, 1, put("x", "a")));
+        apply(&mut kv, cmd(2, 1, put("x", "b")));
+        apply(&mut kv, cmd(3, 4, Op::Get("x".into())));
+        apply(
+            &mut kv,
+            cmd(
+                4,
+                1,
+                Op::Cas {
+                    key: "y".into(),
+                    expect: None,
+                    new: Some(vec![0, 255]),
+                },
+            ),
+        );
+        apply(&mut kv, cmd(5, 2, Op::Delete("z".into())));
         let snap = kv.snapshot();
         let mut restored = Kv::restore(&snap).unwrap();
         assert_eq!(restored, kv);
-        assert_eq!(restored.apply(&cmd(1, 1, put("x", "a"))), Some(Reply::Done));
+        assert_eq!(apply(&mut restored, cmd(1, 1, put("x", "a"))), DONE);
         assert_eq!(restored.get(b"x"), Some(&b"b"[..]), "retry not reapplied");
         assert_eq!(Kv::restore(&Kv::default().snapshot()), Some(Kv::default()));
         assert_eq!(Kv::restore(&snap[..snap.len() - 1]), None);
@@ -494,13 +616,20 @@ mod tests {
         for op in ops {
             let c = cmd(u64::MAX, 7, op);
             let bytes = c.encode();
-            assert_eq!(Command::decode(&bytes), Some(c.clone()));
-            assert_eq!(Command::decode(&bytes[..bytes.len() - 1]), None);
+            assert_eq!(Request::decode(&bytes), Some(c.clone()));
+            assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
             let mut longer = bytes.clone();
             longer.push(0);
-            assert_eq!(Command::decode(&longer), None);
+            assert_eq!(Request::decode(&longer), None);
         }
-        assert_eq!(Command::decode(&[]), None, "a no-op is not a command");
-        assert_eq!(Command::decode(&[2; 18]), None, "unknown version");
+        assert_eq!(Request::decode(&[]), None, "a no-op is not a command");
+        let open = Request::Open { nonce: 1 << 40 };
+        let mut bytes = open.encode();
+        assert_eq!(Request::decode(&bytes), Some(open));
+        assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
+        bytes[0] = 1;
+        assert_eq!(Request::decode(&bytes), None, "version 1");
+        let unnumbered = cmd(1, 0, put("k", "v")).encode();
+        assert_eq!(Request::decode(&unnumbered), None, "seqs start at 1");
     }
 }

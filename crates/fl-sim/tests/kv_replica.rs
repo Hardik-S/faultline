@@ -4,10 +4,10 @@ mod common;
 
 use common::Cluster;
 use fl_env::Disk;
-use fl_kv::{Applied, Command, Op, Replica, Reply};
+use fl_kv::{Applied, Command, Op, Outcome, Replica, Reply, Request};
 
 fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
-    Command { client, seq, op }.encode()
+    Request::Command(Command { client, seq, op }).encode()
 }
 
 /// Every node applies the same commands in the same order, with the same
@@ -42,16 +42,17 @@ fn replicas_agree_and_rebuild_after_restart() {
     let applied: Vec<Vec<Applied>> = (0..3)
         .map(|i| replicas[i].apply(&c.nodes[i]).unwrap())
         .collect();
-    let replies: Vec<Option<Reply>> = applied[l].iter().map(|a| a.reply.clone()).collect();
+    let outcomes: Vec<Outcome> = applied[l].iter().map(|a| a.outcome.clone()).collect();
     assert_eq!(
-        replies,
+        outcomes,
         [
-            Some(Reply::Done),
-            Some(Reply::Done),
-            Some(Reply::Done),
-            Some(Reply::Value(Some("b".into()))),
-            Some(Reply::Cas(true)),
+            Reply::Done,
+            Reply::Done,
+            Reply::Done,
+            Reply::Value(Some("b".into())),
+            Reply::Cas(true),
         ]
+        .map(Outcome::Reply)
     );
     for i in 0..3 {
         assert_eq!(applied[i], applied[l], "node {i}");
@@ -192,7 +193,7 @@ fn a_proposed_batch_commits_in_order() {
     c.run(100);
     for i in 0..3 {
         let applied = replicas[i].apply(&c.nodes[i]).unwrap();
-        let order: Vec<u64> = applied.iter().map(|a| a.cmd.client).collect();
+        let order: Vec<u64> = applied.iter().map(|a| a.request.id().0).collect();
         assert_eq!(order, [1, 2, 3], "node {i}");
         assert_eq!(applied.last().unwrap().index, last);
         assert_eq!(replicas[i].kv.get(b"x"), Some(&b"b"[..]));

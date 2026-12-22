@@ -25,7 +25,7 @@ use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
 use fl_check::Event;
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
-use fl_kv::{Command, Op, Replica, Reply};
+use fl_kv::{Command, Op, Outcome, Replica, Reply, Request};
 use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
@@ -479,7 +479,7 @@ fn run(
             let request = Message {
                 from: n + client.id as NodeId,
                 to,
-                payload: cmd.encode(),
+                payload: Request::Command(cmd).encode(),
             };
             net.send(&mut rng, now, request);
             continue;
@@ -506,7 +506,9 @@ fn run(
             let r = if m.from < n {
                 node.step(&mut env, m.from, &m.payload)
             } else {
-                let cmd = Command::decode(&m.payload).expect("the network keeps bytes intact");
+                let Some(Request::Command(cmd)) = Request::decode(&m.payload) else {
+                    unreachable!("clients send commands, and the network keeps bytes intact")
+                };
                 let client = &mut clients[cmd.client as usize];
                 let taken = if !matches!(cmd.op, Op::Get(_)) {
                     node.propose(&mut env, m.payload).map(|i| i.is_some())
@@ -655,8 +657,11 @@ fn run(
                 .apply(&*node)
                 .map_err(|e| fail(now, format!("node {id}: {e}")))?;
             for a in applied {
-                let client = &mut clients[a.cmd.client as usize];
-                if let (Some(reply), Some(index)) = (a.reply, client.wants(&a.cmd, id)) {
+                let Request::Command(cmd) = a.request else {
+                    continue;
+                };
+                let client = &mut clients[cmd.client as usize];
+                if let (Outcome::Reply(reply), Some(index)) = (a.outcome, client.wants(&cmd, id)) {
                     answer(client, &mut history[index], reply, now, &net, &mut rng);
                 }
             }

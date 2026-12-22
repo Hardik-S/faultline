@@ -4,7 +4,7 @@
 
 use crate::frame;
 use crate::server::{MALFORMED, NOT_LEADER, OK};
-use fl_kv::{Command, Op, Reply};
+use fl_kv::{Command, Op, Reply, Request};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
@@ -52,11 +52,11 @@ impl Client {
     /// Runs `op` to completion, through whichever node leads.
     pub fn call(&mut self, op: Op) -> io::Result<Reply> {
         self.seq += 1;
-        let req = Command {
+        let req = Request::Command(Command {
             client: self.id,
             seq: self.seq,
             op,
-        }
+        })
         .encode();
         let give_up = Instant::now() + self.timeout;
         while Instant::now() < give_up {
