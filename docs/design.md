@@ -271,8 +271,12 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   partition changes: it heals, or one link is cut one way, or one node is
   cut off both ways, or the cluster splits in two.
 - **Crashes:** a random node crashes on 1% of events and restarts up to a
-  second later, keeping only what it synced (plus torn tails).
-- **Bit rot:** on a fifth of crashes, if no disk has rotted yet this run,
+  second later, keeping only what it synced (plus torn tails). Half of
+  them strike between two calls into the node. The other half strike
+  inside one, at any of the node's next 16 disk calls, and what it had
+  sent by then stays sent.
+- **Bit rot:** on a fifth of the first kind, if no disk has rotted yet
+  this run,
   one bit of the victim's synced data flips. The node must refuse to
   open it, and it stays down, as an operator would take it out.
 - **Clocks:** each node runs from a random offset at 0.8x to 1.25x real
@@ -373,6 +377,13 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | `--snapshot-without-sessions` | snapshots that forget sessions | 150 / 2,000 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
+
+Random crashes don't find everything. A vote sent just before it is
+synced only does harm if power fails in that gap, the node restarts, and
+a second candidate asks in the same term: 0 of 12,000 seeds failed with
+that bug planted. So `fl-sim/tests/raft_power.rs` cuts the power at every
+disk call of a vote and of an append in turn, and checks that whatever
+was sent is still true after the restart. It catches the bug every time.
 
 Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
 only what was really wrong: a checker bug (#1) and a durability bug
