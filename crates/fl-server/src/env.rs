@@ -5,41 +5,80 @@ use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// One file per name under `dir`, kept open.
 pub struct FileDisk {
     dir: PathBuf,
+    /// Locked for as long as it is open, so no other node uses `dir`. The
+    /// OS drops the lock if the process dies.
+    _lock: File,
     files: HashMap<String, File>,
 }
 
 impl FileDisk {
+    /// Fails if another `FileDisk`, in this process or not, has `dir` open.
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<FileDisk> {
         let dir = dir.into();
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+            .collect();
         fs::create_dir_all(&dir)?;
+        for made in missing {
+            sync_dir(&made.join(".."))?;
+        }
+        let lock = File::create(dir.join("LOCK"))?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another node", dir.display()),
+            ),
+            TryLockError::Error(e) => e,
+        })?;
         Ok(FileDisk {
             dir,
+            _lock: lock,
             files: HashMap::new(),
         })
     }
 
     fn file(&mut self, name: &str) -> io::Result<&mut File> {
         if !self.files.contains_key(name) {
+            let path = self.dir.join(name);
+            let new = !path.exists();
             let f = OpenOptions::new()
                 // Not `append(true)`: on Windows an append-only handle
                 // can't be truncated.
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(self.dir.join(name))?;
+                .open(path)?;
+            if new {
+                sync_dir(&self.dir)?;
+            }
             self.files.insert(name.into(), f);
         }
         Ok(self.files.get_mut(name).expect("inserted above"))
     }
+}
+
+/// Makes the names in `dir` durable. Syncing a file covers its bytes, but on
+/// Linux not its entry in the directory: after a power loss the file could
+/// be gone, and a vote or log entry with it.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Windows can't open a directory as a file, and has no such call.
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 impl Disk for FileDisk {
@@ -118,9 +157,15 @@ impl Env for OsEnv {
 
 #[cfg(test)]
 pub(crate) fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("faultline-{}-{name}", std::process::id()));
+    let dir = temp_path(name);
     let _ = fs::remove_dir_all(&dir);
     dir
+}
+
+/// Where `temp_dir(name)` is, with whatever is in it left alone.
+#[cfg(test)]
+pub(crate) fn temp_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("faultline-{}-{name}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -158,6 +203,18 @@ mod tests {
         d.sync("f").unwrap();
         drop(d);
         assert_eq!(FileDisk::new(&dir).unwrap().read("f").unwrap(), b"hello!");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two nodes appending to one log would corrupt it.
+    #[test]
+    fn a_directory_in_use_is_refused() {
+        let dir = temp_dir("lock");
+        let first = FileDisk::new(&dir).unwrap();
+        let e = FileDisk::new(&dir).err().expect("it is in use");
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        FileDisk::new(&dir).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
