@@ -119,3 +119,9 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 - **Expiry counts log entries, not time.** Replicas apply an entry at different times and have no common clock, so a time limit would drop a session on one replica and keep it on another.
 - **A command from an unknown session is refused.** Applying it as a new client's first would apply a late retry twice, which is what D6 exists to prevent.
 - **The cost:** a write retried after its session expired has an unknown outcome, and the client reports that instead of guessing.
+
+## D12. A WAL sync takes two fsyncs (extends D4)
+- **The first makes the records durable, the second the marker that says so.** The marker is what tells rot in synced data, an error, from a torn tail, which is cut off (BUGS.md #2).
+- **One fsync for both can't tell them apart.** If power fails during it, the disk may keep the marker and tear a record before it. That batch was never acknowledged, but it looks exactly like an acknowledged one that rotted. Refusing to open would lose a healthy node; cutting it off would lose real writes when it was rot.
+- **A synced length in a header block costs the same.** It may only be written once the data is durable, so it needs its own fsync too.
+- **Rejected: put each marker in the next batch.** That takes one fsync, but rot in the last batch would pass for a torn tail, and the last batch can hold the only entry that makes a commit.

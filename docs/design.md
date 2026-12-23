@@ -1,7 +1,7 @@
 # faultline: design
 
 How the pieces fit together and why each one is shaped the way it is.
-The decisions themselves (D1–D10) are in [DECISIONS.md](../DECISIONS.md);
+The decisions themselves (D1–D12) are in [DECISIONS.md](../DECISIONS.md);
 this document points back at them, and at the code that implements them.
 
 ## 1. One core, two drivers
@@ -81,7 +81,8 @@ marker after it claiming more bytes than the bad frame's offset is rot,
 and `open` fails with `InvalidData`. Otherwise it is a torn tail and is
 truncated. A marker is written only after its sync returned, so it never
 claims bytes that weren't durable. This costs a second fsync per sync,
-which shows up in the benchmarks ([bench.md](bench.md)).
+which shows up in the benchmarks ([bench.md](bench.md)); D12 says why
+one can't do it.
 
 ### Memtable, SSTables, bloom filters
 
