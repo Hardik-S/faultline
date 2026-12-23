@@ -55,6 +55,11 @@ switching use a commit-point record instead of the usual write-then-rename.
 
 ## 2. Storage engine (D4)
 
+Raft keeps its log, term, vote and snapshots in this engine's WAL. The
+rest of it, from the memtable down, stands alone for now: the replicated
+state machine holds its data in a `BTreeMap` and is durable through the
+log and snapshots, not through `Db` ([#38](https://github.com/Hardik-S/faultline/issues/38)).
+
 ### WAL framing, and telling rot from a torn tail
 
 Every log in the system (the KV WAL, the MANIFEST, the Raft log, the Raft
