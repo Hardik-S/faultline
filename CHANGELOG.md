@@ -18,6 +18,8 @@
 - An AppendEntries is bounded by bytes as well as by entry count, and a
   request over 1 MiB is refused (#32). An append over the frame limit
   could never be sent, so its entry never replicated.
+- The gets of one loop turn share one ReadIndex round (#33). With 32
+  clients and only reads, 4,400 ops/s became 7,400.
 
 ## 0.1.0 (2026-12-22)
 
