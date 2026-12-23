@@ -5,7 +5,7 @@
 //! `fl_sim::raft` covers the lossy network; these pin down the mechanics.
 
 use fl_raft::log::{Entry, Log};
-use fl_raft::node::{Config, Node, Role};
+use fl_raft::node::{Config, Msg, Node, Role};
 use fl_raft::stable::{HardState, Stable};
 use fl_sim::SimEnv;
 use std::collections::BTreeSet;
@@ -22,6 +22,8 @@ pub struct Cluster {
     pub clock_step: Vec<u64>,
     /// Messages delivered so far.
     pub delivered: u64,
+    /// The entry sizes in each AppendEntries delivered so far.
+    pub appends: Vec<Vec<usize>>,
 }
 
 impl Cluster {
@@ -56,7 +58,7 @@ impl Cluster {
                     election_timeout: 150 * MS,
                     heartbeat: 30 * MS,
                     max_batch: 64,
-                    snapshot_chunk: 16,
+                    max_bytes: 16,
                 };
                 Node::open(cfg, env).unwrap()
             })
@@ -67,6 +69,7 @@ impl Cluster {
             cut: BTreeSet::new(),
             clock_step: vec![MS; n as usize],
             delivered: 0,
+            appends: Vec::new(),
         }
     }
 
@@ -82,7 +85,7 @@ impl Cluster {
             election_timeout: 150 * MS,
             heartbeat: 30 * MS,
             max_batch: 64,
-            snapshot_chunk: 16,
+            max_bytes: 16,
         };
         self.nodes[i] = Node::open(cfg, env).unwrap();
     }
@@ -103,6 +106,10 @@ impl Cluster {
                     }
                     let env = &mut self.envs[to as usize];
                     self.delivered += 1;
+                    if let Some(Msg::Append { entries, .. }) = Msg::decode(&m) {
+                        self.appends
+                            .push(entries.iter().map(|e| e.data.len()).collect());
+                    }
                     self.nodes[to as usize].step(env, from, &m).unwrap();
                     mail.extend(env.outbox.drain(..).map(|(t, m)| (to, t, m)));
                 }

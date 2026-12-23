@@ -211,7 +211,7 @@ fn node_loop(
         election_timeout: 300 * MS,
         heartbeat: 50 * MS,
         max_batch: 64,
-        snapshot_chunk: 1 << 20,
+        max_bytes: 1 << 20,
     };
     let mut env = OsEnv::new(cfg.id, FileDisk::new(&cfg.dir)?, peers);
     let mut node = Node::open(raft, &mut env)?;

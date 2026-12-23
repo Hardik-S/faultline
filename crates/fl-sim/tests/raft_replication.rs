@@ -83,7 +83,7 @@ fn old_term_entry_on_a_majority_waits_for_the_noop() {
         election_timeout: 150 * MS,
         heartbeat: 30 * MS,
         max_batch: 1,
-        snapshot_chunk: 16,
+        max_bytes: 16,
     };
     let mut node = Node::open(cfg, &mut env).unwrap();
     env.now = node.deadline();
@@ -141,4 +141,27 @@ fn appends_in_flight_do_not_multiply() {
     // 2 followers x (append + ack) = 4, plus one heartbeat round at most.
     assert!(per_entry <= 4.5, "{per_entry} messages per entry");
     assert_eq!(c.nodes[l].commit_index(), c.nodes[l].log().last_index());
+}
+
+/// A follower that was away gets the entries it missed in appends bounded
+/// by bytes (16 here), not only by count. An entry over the bound goes
+/// alone, and doesn't hold up the ones behind it.
+#[test]
+fn appends_are_bounded_by_bytes() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let away = (l + 1) % 3;
+    c.isolate(away as u32);
+    for len in [6, 6, 6, 40, 6, 6] {
+        c.nodes[l].propose(&mut c.envs[l], vec![7; len]).unwrap();
+    }
+    c.run(10);
+    c.cut.clear();
+    c.appends.clear();
+    c.run(1_000);
+    let mut sent: Vec<Vec<usize>> = c.appends.clone();
+    sent.retain(|a| !a.is_empty());
+    assert_eq!(sent, [vec![6, 6], vec![6], vec![40], vec![6, 6]]);
+    assert_eq!(c.terms(away), c.terms(l));
 }

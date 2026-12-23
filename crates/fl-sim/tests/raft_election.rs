@@ -249,7 +249,7 @@ fn votes_only_for_an_up_to_date_log() {
             election_timeout: 150_000_000,
             heartbeat: 30_000_000,
             max_batch: 64,
-            snapshot_chunk: 16,
+            max_bytes: 16,
         };
         let mut node = Node::open(cfg, &mut env).unwrap();
         let ask = Msg::RequestVote {
