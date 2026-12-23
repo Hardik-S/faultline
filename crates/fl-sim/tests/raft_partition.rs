@@ -78,3 +78,27 @@ fn refused_prevote_teaches_the_newer_term() {
     assert_eq!(c.leader(), 0);
     assert!(c.nodes[0].term() > 9);
 }
+
+/// Every node knows who leads once it has heard from it, forgets it when it
+/// goes quiet, and learns the next one. So does the leader itself, which
+/// steps down when it is cut off.
+#[test]
+fn nodes_know_who_leads() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    assert_eq!(c.nodes[0].leader(), None, "nobody yet");
+    c.run(400);
+    let old = c.leader();
+    for node in &c.nodes {
+        assert_eq!(node.leader(), Some(old as u32));
+    }
+    c.isolate(old as u32);
+    c.run(1_000);
+    assert_eq!(c.nodes[old].leader(), None, "cut off");
+    let new = c.leader();
+    assert_ne!(new, old);
+    c.cut.clear();
+    c.run(100);
+    for node in &c.nodes {
+        assert_eq!(node.leader(), Some(new as u32));
+    }
+}
