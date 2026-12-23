@@ -27,8 +27,10 @@ pub struct Config {
     /// Most entries one AppendEntries carries. A follower far behind catches
     /// up over several round trips instead of in one huge message.
     pub max_batch: usize,
-    /// Most bytes of a snapshot one InstallSnapshot carries.
-    pub snapshot_chunk: usize,
+    /// Most bytes of entries one AppendEntries carries, or of a snapshot one
+    /// InstallSnapshot does. An entry bigger than this travels alone: the
+    /// driver must keep entries within what its transport can send.
+    pub max_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -822,7 +824,7 @@ impl Node {
                 _ => 0,
             };
             let rest = &snap.data[offset..];
-            let chunk = &rest[..rest.len().min(self.cfg.snapshot_chunk)];
+            let chunk = &rest[..rest.len().min(self.cfg.max_bytes)];
             let msg = Msg::InstallSnapshot {
                 term: self.term(),
                 index: snap.index,
@@ -835,7 +837,15 @@ impl Node {
             send(env, to, &msg);
             return;
         }
-        let entries = self.log.entries_from(p.next, self.cfg.max_batch).to_vec();
+        let unsent = self.log.entries_from(p.next, self.cfg.max_batch);
+        let mut bytes = 0;
+        let fit = unsent.iter().take_while(|e| {
+            bytes += e.data.len();
+            bytes <= self.cfg.max_bytes
+        });
+        // At least one, or a big entry would block the ones behind it forever.
+        let count = fit.count().max(1).min(unsent.len());
+        let entries = unsent[..count].to_vec();
         if let Some(p) = self.progress.get_mut(&to) {
             p.next += entries.len() as u64;
         }

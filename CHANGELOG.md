@@ -15,6 +15,9 @@
   0.1.0 data directory.
 - Snapshots cross the network in chunks of 1 MiB (#30). One over 64 MiB,
   the frame limit, could never reach a follower before.
+- An AppendEntries is bounded by bytes as well as by entry count, and a
+  request over 1 MiB is refused (#32). An append over the frame limit
+  could never be sent, so its entry never replicated.
 
 ## 0.1.0 (2026-12-22)
 

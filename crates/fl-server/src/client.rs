@@ -4,7 +4,7 @@
 //! opens its session before its first write; gets don't need one.
 
 use crate::frame;
-use crate::server::{EXPIRED, MALFORMED, NOT_LEADER, OK};
+use crate::server::{EXPIRED, MALFORMED, MAX_REQUEST, NOT_LEADER, OK, TOO_BIG};
 use fl_kv::{Command, MAX_IDLE, Op, Reply, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -12,11 +12,15 @@ use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const REQUEST_TOO_BIG: &str = "the request is over 1 MiB";
+
 /// What one node said to a request.
 enum Answer {
     Took(Vec<u8>),
     NotLeader,
     Expired,
+    /// Sending it again, there or elsewhere, would get the same answer.
+    Refused(&'static str),
 }
 
 pub struct Client {
@@ -99,6 +103,9 @@ impl Client {
     fn send(&mut self, request: &Request) -> io::Result<Option<Vec<u8>>> {
         let mut unsure = false;
         let req = request.encode();
+        if req.len() > MAX_REQUEST {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, REQUEST_TOO_BIG));
+        }
         let give_up = Instant::now() + self.timeout;
         while Instant::now() < give_up {
             match self.try_node(self.leader, &req) {
@@ -110,6 +117,9 @@ impl Client {
                     ));
                 }
                 Ok(Answer::Expired) => return Ok(None),
+                Ok(Answer::Refused(why)) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+                }
                 Ok(Answer::NotLeader) => {}
                 Err(_) => unsure = true, // down or slow
             }
@@ -135,10 +145,10 @@ impl Client {
             Some((&OK, answer)) => Ok(Answer::Took(answer.to_vec())),
             Some((&NOT_LEADER, [])) => Ok(Answer::NotLeader),
             Some((&EXPIRED, [])) => Ok(Answer::Expired),
-            Some((&MALFORMED, [])) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "server could not decode the request",
-            )),
+            Some((&TOO_BIG, [])) => Ok(Answer::Refused(REQUEST_TOO_BIG)),
+            Some((&MALFORMED, [])) => {
+                Ok(Answer::Refused("the server could not decode the request"))
+            }
             _ => Err(bad("bad answer")),
         }
     }
@@ -163,4 +173,32 @@ fn unexpected(r: &Reply) -> io::Error {
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A node that can't decode a request won't on the next try either, and
+    /// nor will the others: the client says so at once.
+    #[test]
+    fn a_refused_request_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = Client::new(vec![listener.local_addr().unwrap()]);
+        let node = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(frame::read(&mut s).unwrap().unwrap(), [1], "the hello");
+            let mut requests = 0;
+            while let Ok(Some(_)) = frame::read(&mut s) {
+                requests += 1;
+                frame::write(&mut s, &[MALFORMED]).unwrap();
+            }
+            requests
+        });
+        let e = c.get(b"k").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        drop(c);
+        assert_eq!(node.join().unwrap(), 1);
+    }
 }

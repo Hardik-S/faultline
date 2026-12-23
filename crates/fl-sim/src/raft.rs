@@ -225,14 +225,14 @@ fn answer(
     client.at = at + rng.random_range(0..50 * MS);
 }
 
-fn config(id: NodeId, n: u32, max_batch: usize, snapshot_chunk: usize) -> Config {
+fn config(id: NodeId, n: u32, max_batch: usize, max_bytes: usize) -> Config {
     Config {
         id,
         peers: (0..n).filter(|&p| p != id).collect(),
         election_timeout: 150 * MS,
         heartbeat: 30 * MS,
         max_batch,
-        snapshot_chunk,
+        max_bytes,
     }
 }
 
@@ -253,8 +253,8 @@ fn config(id: NodeId, n: u32, max_batch: usize, snapshot_chunk: usize) -> Config
 /// node is cut off both ways, or the cluster splits in two.
 ///
 /// Each node snapshots its replica every 5 to 40 applied entries (drawn per
-/// seed) and compacts its log behind it. Snapshots are sent in chunks of 16
-/// to 512 bytes (also drawn per seed).
+/// seed) and compacts its log behind it. A message carries at most 16
+/// to 512 bytes (also drawn per seed) of entries or of a snapshot.
 ///
 /// Then the faults stop, and every request still pending must be answered
 /// within 5 simulated seconds.
@@ -334,8 +334,8 @@ fn run(
     let max_batch = rng.random_range(1..=64);
     let snap_every = rng.random_range(5..=40);
     // A few hundred bytes hold a whole snapshot here, so most take several
-    // chunks.
-    let chunk = rng.random_range(16..=512);
+    // chunks, and the smallest bounds hold an append to an entry or two.
+    let bytes = rng.random_range(16..=512);
     // Short, so that sessions expire while their clients still retry.
     let idle = rng.random_range(5..=40);
     let mut installs = 0;
@@ -589,7 +589,7 @@ fn run(
             };
             let r = match slot.node.as_mut() {
                 Some(node) => node.tick(&mut env),
-                None => match Node::open(config(due as NodeId, n, max_batch, chunk), &mut env) {
+                None => match Node::open(config(due as NodeId, n, max_batch, bytes), &mut env) {
                     // Detected: take the node out for good.
                     Err(e)
                         if e.kind() == io::ErrorKind::InvalidData
