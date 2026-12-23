@@ -365,7 +365,7 @@ fn answer_client(clients: &mut HashMap<u64, TcpStream>, conn: u64, answer: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::temp_dir;
+    use crate::env::{temp_dir, temp_path};
 
     pub(crate) fn cluster(name: &str, n: u32) -> Vec<Handle> {
         let listeners: Vec<TcpListener> = (0..n)
@@ -564,6 +564,48 @@ mod tests {
             assert_eq!(v, Some(i.to_le_bytes().to_vec()), "k{i}");
         }
         assert_eq!(c.get(b"after").unwrap(), Some(b"stop".to_vec()));
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// All three nodes stop, and start again on the same files: what was
+    /// written reads back, and new writes go through. The second round
+    /// starts from a snapshot, as 1,000 entries were applied by then.
+    #[test]
+    fn a_cluster_restarts_from_its_files() {
+        let mut nodes = cluster("restart", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let restart = |nodes: Vec<Handle>| -> Vec<Handle> {
+            for node in nodes {
+                node.stop().unwrap();
+            }
+            (0..3)
+                .map(|i| {
+                    let cfg = Config {
+                        id: i as NodeId,
+                        addrs: addrs.clone(),
+                        dir: temp_path(&format!("restart-{i}")),
+                        snap_every: 1000,
+                    };
+                    spawn(cfg, TcpListener::bind(addrs[i]).unwrap()).unwrap()
+                })
+                .collect()
+        };
+        for (round, writes) in [(0u32, 20u32), (1, 1000)] {
+            let mut c = crate::client::Client::new(addrs.clone());
+            for w in 0..writes {
+                let v = [round.to_le_bytes(), w.to_le_bytes()].concat();
+                c.put(&round.to_le_bytes(), &v).unwrap();
+            }
+            nodes = restart(nodes);
+            let mut c = crate::client::Client::new(addrs.clone());
+            for (r, last) in [(0u32, 19u32), (1, 999)] {
+                let v = [r.to_le_bytes(), last.to_le_bytes()].concat();
+                let want = (r <= round).then_some(v);
+                assert_eq!(c.get(&r.to_le_bytes()).unwrap(), want, "round {round}");
+            }
+        }
         for node in nodes {
             node.stop().unwrap();
         }

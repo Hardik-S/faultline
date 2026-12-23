@@ -157,9 +157,15 @@ impl Env for OsEnv {
 
 #[cfg(test)]
 pub(crate) fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("faultline-{}-{name}", std::process::id()));
+    let dir = temp_path(name);
     let _ = fs::remove_dir_all(&dir);
     dir
+}
+
+/// Where `temp_dir(name)` is, with whatever is in it left alone.
+#[cfg(test)]
+pub(crate) fn temp_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("faultline-{}-{name}", std::process::id()))
 }
 
 #[cfg(test)]
