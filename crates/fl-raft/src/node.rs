@@ -150,6 +150,9 @@ pub struct Node {
     quorum_check_at: Nanos,
     /// When we last heard from a leader of our term (or were one).
     leader_seen_at: Option<Nanos>,
+    /// Who leads our term, as far as we know. A hint for clients only: no
+    /// decision here rests on it.
+    leader: Option<NodeId>,
     /// ReadIndex: bumped for each read, and carried by every Append sent
     /// after it, so an ack of round `r` answers a message sent after read `r`
     /// arrived.
@@ -201,6 +204,7 @@ impl Node {
             heard: BTreeSet::new(),
             quorum_check_at: 0,
             leader_seen_at: None,
+            leader: None,
             round: 0,
             acked: BTreeMap::new(),
             reads: Vec::new(),
@@ -213,6 +217,11 @@ impl Node {
 
     pub fn role(&self) -> Role {
         self.role
+    }
+
+    /// Who leads, as far as this node knows. It may be out of date.
+    pub fn leader(&self) -> Option<NodeId> {
+        self.leader
     }
 
     pub fn term(&self) -> u64 {
@@ -379,6 +388,7 @@ impl Node {
                 let cluster = self.cfg.peers.len() + 1;
                 if self.heard.len() < cluster / 2 {
                     self.role = Role::Follower;
+                    self.leader = None;
                     self.reset_election_timer(env);
                     return Ok(());
                 }
@@ -397,6 +407,7 @@ impl Node {
         // off from the cluster never gets a majority, so it never bumps its
         // term, and when it comes back it can't force a needless election.
         self.role = Role::PreCandidate;
+        self.leader = None; // it went quiet
         self.votes = BTreeSet::from([self.cfg.id]);
         self.reset_election_timer(env);
         self.broadcast(
@@ -472,6 +483,7 @@ impl Node {
                 },
             )?;
             self.role = Role::Follower;
+            self.leader = None;
         }
         let term = self.term();
         match msg {
@@ -552,6 +564,7 @@ impl Node {
                 // checks that, so no assert here hides it).
                 self.role = Role::Follower;
                 self.leader_seen_at = Some(env.now());
+                self.leader = Some(from);
                 self.reset_election_timer(env);
                 // Consistency check: we must hold the leader's entry at `prev`.
                 // Below our base, we did: it is committed, in our snapshot.
@@ -602,6 +615,7 @@ impl Node {
                 }
                 self.role = Role::Follower;
                 self.leader_seen_at = Some(env.now());
+                self.leader = Some(from);
                 self.reset_election_timer(env);
                 // A snapshot at or below our commit index tells us nothing
                 // (a duplicate, or one sent before our acks arrived). Past
@@ -754,6 +768,7 @@ impl Node {
             return Ok(());
         }
         self.role = Role::Leader;
+        self.leader = Some(self.cfg.id);
         self.heard.clear();
         self.acked.clear();
         self.round_sent.clear();

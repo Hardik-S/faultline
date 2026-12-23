@@ -20,6 +20,9 @@
   could never be sent, so its entry never replicated.
 - The gets of one loop turn share one ReadIndex round (#33). With 32
   clients and only reads, 4,400 ops/s became 7,400.
+- `NOT_LEADER` names the leader, and clients go there next. A leader that
+  steps down answers the gets it was confirming instead of dropping them
+  (#34).
 
 ## 0.1.0 (2026-12-22)
 

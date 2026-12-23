@@ -17,7 +17,8 @@ const REQUEST_TOO_BIG: &str = "the request is over 1 MiB";
 /// What one node said to a request.
 enum Answer {
     Took(Vec<u8>),
-    NotLeader,
+    /// It names the node it takes for the leader, if it knows one.
+    NotLeader(Option<usize>),
     Expired,
     /// Sending it again, there or elsewhere, would get the same answer.
     Refused(&'static str),
@@ -29,7 +30,7 @@ pub struct Client {
     seq: u64,
     addrs: Vec<SocketAddr>,
     conns: Vec<Option<TcpStream>>,
-    /// The node to try first: the last one that answered.
+    /// The node to try next: the last one that answered, or the one it named.
     leader: usize,
     /// How long to wait for one node's answer before trying the next.
     pub attempt_timeout: Duration,
@@ -107,7 +108,9 @@ impl Client {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, REQUEST_TOO_BIG));
         }
         let give_up = Instant::now() + self.timeout;
+        let mut tried = 0;
         while Instant::now() < give_up {
+            let mut next = (self.leader + 1) % self.addrs.len();
             match self.try_node(self.leader, &req) {
                 Ok(Answer::Took(answer)) => return Ok(Some(answer)),
                 Ok(Answer::Expired) if unsure => {
@@ -120,13 +123,14 @@ impl Client {
                 Ok(Answer::Refused(why)) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
                 }
-                Ok(Answer::NotLeader) => {}
+                Ok(Answer::NotLeader(leader)) => next = leader.unwrap_or(next),
                 Err(_) => unsure = true, // down or slow
             }
-            // Next node. A short pause once round the cluster lets an
-            // election finish.
-            self.leader = (self.leader + 1) % self.addrs.len();
-            if self.leader == 0 {
+            // A short pause after as many tries as there are nodes lets an
+            // election finish. Hints can be stale, and point in a circle.
+            self.leader = next;
+            tried += 1;
+            if tried % self.addrs.len() == 0 {
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -143,7 +147,11 @@ impl Client {
         let answer = r?;
         match answer.split_first() {
             Some((&OK, answer)) => Ok(Answer::Took(answer.to_vec())),
-            Some((&NOT_LEADER, [])) => Ok(Answer::NotLeader),
+            Some((&NOT_LEADER, hint)) => {
+                let id = hint.try_into().map(u32::from_le_bytes).ok();
+                let known = id.map(|id| id as usize).filter(|&i| i < self.addrs.len());
+                Ok(Answer::NotLeader(known))
+            }
             Some((&EXPIRED, [])) => Ok(Answer::Expired),
             Some((&TOO_BIG, [])) => Ok(Answer::Refused(REQUEST_TOO_BIG)),
             Some((&MALFORMED, [])) => {
@@ -200,5 +208,30 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         drop(c);
         assert_eq!(node.join().unwrap(), 1);
+    }
+
+    /// A node that names the leader saves the client the nodes in between:
+    /// the second of these three never hears from it.
+    #[test]
+    fn the_client_goes_to_the_leader_it_is_told_of() {
+        let nodes: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs = nodes.iter().map(|l| l.local_addr().unwrap()).collect();
+        let serve = |l: &TcpListener, answer: Vec<u8>| {
+            let (mut s, _) = l.accept().unwrap();
+            frame::read(&mut s).unwrap(); // the hello
+            frame::read(&mut s).unwrap();
+            frame::write(&mut s, &answer).unwrap();
+        };
+        let client = thread::spawn(move || Client::new(addrs).get(b"k").unwrap());
+        serve(&nodes[0], [&[NOT_LEADER][..], &2u32.to_le_bytes()].concat());
+        serve(
+            &nodes[2],
+            [&[OK][..], &Reply::Value(None).encode()].concat(),
+        );
+        assert_eq!(client.join().unwrap(), None);
+        nodes[1].set_nonblocking(true).unwrap();
+        assert!(nodes[1].accept().is_err(), "node 1 was asked");
     }
 }
