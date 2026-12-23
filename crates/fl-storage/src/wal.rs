@@ -96,9 +96,7 @@ impl Wal {
     }
 
     /// Makes every record appended so far durable, then records that with a
-    /// marker, itself synced.
-    // ponytail: two fsyncs per sync. A fixed header block holding the synced
-    // length, rewritten in place on a sector-atomic disk, would need one.
+    /// marker, itself synced. Why that takes two fsyncs: D12.
     pub fn sync(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
         disk.sync(&self.file)?;
         let synced = self.len.to_le_bytes();

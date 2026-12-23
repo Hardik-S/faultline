@@ -18,22 +18,30 @@ SN560 NVMe SSD, Windows 11 Home. A 100-byte write plus fsync takes about
 1 ms on this disk. It is a laptop, not a server: treat the numbers as
 relative.
 
-## Results (at c11f285)
+## Results (at 6ffd906)
 
-| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 | ops/s at 0.1.0 | put p50 at 0.1.0 |
+| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 | ops/s at 7b65763 | p50 at 7b65763 |
 |---|---|---|---|---|---|---|---|---|
-| 50% | 1 | 642 | 1.1 ms | 4.1 ms | 0.7 ms | 2.4 ms | 436 | 3.7 ms |
-| 50% | 8 | 1,588 | 4.8 ms | 10.4 ms | 4.4 ms | 5.3 ms | 1,073 | 8.2 ms |
-| 50% | 32 | 3,944 | 8.2 ms | 14.1 ms | 8.4 ms | 8.1 ms | 3,597 | 9.7 ms |
-| 95% | 1 | 1,373 | 0.6 ms | 3.5 ms | 0.6 ms | 2.6 ms | 1,230 | 4.1 ms |
-| 95% | 8 | 4,188 | 1.3 ms | 6.2 ms | 1.2 ms | 3.3 ms | 3,514 | 4.4 ms |
-| 95% | 32 | 6,604 | 4.7 ms | 8.8 ms | 4.6 ms | 5.5 ms | 5,720 | 7.0 ms |
+| 50% | 1 | 511 | 1.2 ms | 4.5 ms | 0.8 ms | 3.0 ms | 509 | 1.3 ms |
+| 50% | 8 | 1,202 | 6.6 ms | 12.3 ms | 5.4 ms | 7.3 ms | 1,185 | 6.7 ms |
+| 50% | 32 | 3,173 | 9.1 ms | 22.6 ms | 9.4 ms | 8.6 ms | 2,824 | 10.3 ms |
+| 95% | 1 | 1,037 | 0.7 ms | 4.2 ms | 0.7 ms | 3.5 ms | 1,066 | 0.7 ms |
+| 95% | 8 | 3,329 | 1.5 ms | 7.7 ms | 1.5 ms | 4.2 ms | 3,027 | 1.9 ms |
+| 95% | 32 | 4,483 | 6.8 ms | 15.0 ms | 6.8 ms | 7.7 ms | 3,549 | 8.7 ms |
+
+7b65763 is the last commit before gets that arrive together shared one
+ReadIndex round (#33). That helps when many gets wait at once, and does
+nothing for one client.
 
 Each number is the median of five 2 s runs, the two versions taking turns
-so that a slow spell of the disk hits both. Compare within this table only:
-the laptop itself varies by day. When 0.1.0 was released the same code
-measured 237 ops/s with one client and 2,426 with 32 (50% reads, one 10 s
-run each), against 436 and 3,597 here.
+so that a slow spell of the disk hits both. **Compare within this table
+only: the laptop varies by day.** An earlier version of this page had
+c11f285 at 3,944 ops/s (50% reads, 32 clients) and 6,604 (95%). Run again
+on the day of this table, the same commit did 2,867 and 3,534.
+
+Sending entries before syncing them (#24) was measured the same way, on
+another day, with one client and 50% reads: a put's p50 went from 3.7 ms
+at 0.1.0 to 2.4 ms.
 
 ## What bounds it
 
@@ -47,8 +55,9 @@ run each), against 436 and 3,597 here.
   with clients while p50 grows slowly.
 - **A get** costs no fsync: one heartbeat round to a majority to confirm
   leadership, then a read from the leader's replica. With one client that
-  is about 1 ms. Under load, gets wait behind puts on the same
-  single-threaded node loop.
+  is about 1 ms. Gets that reach the loop in the same turn share one round
+  (#33). Under load, gets wait behind puts on the same single-threaded
+  node loop.
 - **The node loop is one thread** by design (D2: the same state machine
   the simulator drives). Every fsync blocks it, so while a node syncs, the
   gets and acks that arrive wait. The next step would be a log writer on

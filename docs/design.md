@@ -1,7 +1,7 @@
 # faultline: design
 
 How the pieces fit together and why each one is shaped the way it is.
-The decisions themselves (D1–D10) are in [DECISIONS.md](../DECISIONS.md);
+The decisions themselves (D1–D12) are in [DECISIONS.md](../DECISIONS.md);
 this document points back at them, and at the code that implements them.
 
 ## 1. One core, two drivers
@@ -55,6 +55,11 @@ switching use a commit-point record instead of the usual write-then-rename.
 
 ## 2. Storage engine (D4)
 
+Raft keeps its log, term, vote and snapshots in this engine's WAL. The
+rest of it, from the memtable down, stands alone for now: the replicated
+state machine holds its data in a `BTreeMap` and is durable through the
+log and snapshots, not through `Db` ([#38](https://github.com/Hardik-S/faultline/issues/38)).
+
 ### WAL framing, and telling rot from a torn tail
 
 Every log in the system (the KV WAL, the MANIFEST, the Raft log, the Raft
@@ -81,7 +86,8 @@ marker after it claiming more bytes than the bad frame's offset is rot,
 and `open` fails with `InvalidData`. Otherwise it is a torn tail and is
 truncated. A marker is written only after its sync returned, so it never
 claims bytes that weren't durable. This costs a second fsync per sync,
-which shows up in the benchmarks ([bench.md](bench.md)).
+which shows up in the benchmarks ([bench.md](bench.md)); D12 says why
+one can't do it.
 
 ### Memtable, SSTables, bloom filters
 
@@ -199,7 +205,8 @@ moment, or that majority would have refused us. The leader serves the
 read from its replica once that has applied through the recorded index.
 A leader serves no reads until an entry of its own term has committed,
 since until then its commit index may be behind what an earlier leader
-committed.
+committed. Over TCP, the gets that arrive in one turn of the node loop
+share a round, since one round proves the same thing for all of them.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
 replica, and 195 of 300 seeds then fail linearizability.
