@@ -5,7 +5,7 @@ use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -14,15 +14,28 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// One file per name under `dir`, kept open.
 pub struct FileDisk {
     dir: PathBuf,
+    /// Locked for as long as it is open, so no other node uses `dir`. The
+    /// OS drops the lock if the process dies.
+    _lock: File,
     files: HashMap<String, File>,
 }
 
 impl FileDisk {
+    /// Fails if another `FileDisk`, in this process or not, has `dir` open.
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<FileDisk> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
+        let lock = File::create(dir.join("LOCK"))?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another node", dir.display()),
+            ),
+            TryLockError::Error(e) => e,
+        })?;
         Ok(FileDisk {
             dir,
+            _lock: lock,
             files: HashMap::new(),
         })
     }
@@ -158,6 +171,18 @@ mod tests {
         d.sync("f").unwrap();
         drop(d);
         assert_eq!(FileDisk::new(&dir).unwrap().read("f").unwrap(), b"hello!");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two nodes appending to one log would corrupt it.
+    #[test]
+    fn a_directory_in_use_is_refused() {
+        let dir = temp_dir("lock");
+        let first = FileDisk::new(&dir).unwrap();
+        let e = FileDisk::new(&dir).err().expect("it is in use");
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        FileDisk::new(&dir).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
