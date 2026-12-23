@@ -17,6 +17,8 @@ enum Answer {
     Took(Vec<u8>),
     NotLeader,
     Expired,
+    /// Sending it again, there or elsewhere, would get the same answer.
+    Refused(&'static str),
 }
 
 pub struct Client {
@@ -110,6 +112,9 @@ impl Client {
                     ));
                 }
                 Ok(Answer::Expired) => return Ok(None),
+                Ok(Answer::Refused(why)) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+                }
                 Ok(Answer::NotLeader) => {}
                 Err(_) => unsure = true, // down or slow
             }
@@ -135,10 +140,9 @@ impl Client {
             Some((&OK, answer)) => Ok(Answer::Took(answer.to_vec())),
             Some((&NOT_LEADER, [])) => Ok(Answer::NotLeader),
             Some((&EXPIRED, [])) => Ok(Answer::Expired),
-            Some((&MALFORMED, [])) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "server could not decode the request",
-            )),
+            Some((&MALFORMED, [])) => {
+                Ok(Answer::Refused("the server could not decode the request"))
+            }
             _ => Err(bad("bad answer")),
         }
     }
@@ -163,4 +167,32 @@ fn unexpected(r: &Reply) -> io::Error {
 
 fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// A node that can't decode a request won't on the next try either, and
+    /// nor will the others: the client says so at once.
+    #[test]
+    fn a_refused_request_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = Client::new(vec![listener.local_addr().unwrap()]);
+        let node = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(frame::read(&mut s).unwrap().unwrap(), [1], "the hello");
+            let mut requests = 0;
+            while let Ok(Some(_)) = frame::read(&mut s) {
+                requests += 1;
+                frame::write(&mut s, &[MALFORMED]).unwrap();
+            }
+            requests
+        });
+        let e = c.get(b"k").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        drop(c);
+        assert_eq!(node.join().unwrap(), 1);
+    }
 }
