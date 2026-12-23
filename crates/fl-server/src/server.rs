@@ -18,7 +18,7 @@
 //! - `4`: the request is over `MAX_REQUEST` bytes, so it was not looked at.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
-//! request that loses its leader midway gets no answer, and the client
+//! write that loses its leader midway gets no answer, and the client
 //! times out and retries the same `(client, seq)` elsewhere: the session
 //! table makes that safe (D6).
 
@@ -325,9 +325,12 @@ fn node_loop(
             false
         });
         if node.role() != Role::Leader {
-            // Its reads were dropped (see `ready_reads`), and its writes
-            // may never commit: those clients time out and retry.
-            reads.clear();
+            // Its reads were dropped (see `ready_reads`) and changed nothing,
+            // so those clients can go elsewhere at once. Its writes may
+            // still commit: their clients time out and retry.
+            for (conn, _) in reads.drain().flat_map(|(_, gets)| gets) {
+                answer_client(&mut clients, conn, &not_leader(&node));
+            }
             writes.clear();
         }
         if applied >= node.snapshot().index + cfg.snap_every {
@@ -433,6 +436,23 @@ mod tests {
         while ask(&nodes, (l + 1) % 3) != named {
             assert!(Instant::now() < deadline);
         }
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// A get waiting for its round when the leader loses its majority is
+    /// told to go elsewhere. It used to get no answer at all.
+    #[test]
+    fn a_deposed_leader_answers_its_pending_gets() {
+        let mut nodes = cluster("deposed", 3);
+        let l = wait_for_one_leader(&nodes);
+        let leader = nodes.remove(l);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+        let nodes = [leader];
+        assert_eq!(ask(&nodes, 0), [NOT_LEADER]);
         for node in nodes {
             node.stop().unwrap();
         }
