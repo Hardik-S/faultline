@@ -15,7 +15,8 @@ pub type Nanos = u64;
 /// prefix of the unsynced bytes, possibly with the last of them torn.
 pub trait Disk {
     fn append(&mut self, file: &str, data: &[u8]) -> io::Result<()>;
-    /// Makes every byte appended so far durable.
+    /// Makes every byte appended so far durable, and the file with them if
+    /// it is new.
     fn sync(&mut self, file: &str) -> io::Result<()>;
     /// The whole file, unsynced bytes included. A missing file reads as empty.
     fn read(&self, file: &str) -> io::Result<Vec<u8>>;

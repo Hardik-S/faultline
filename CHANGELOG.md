@@ -23,6 +23,8 @@
 - `NOT_LEADER` names the leader, and clients go there next. A leader that
   steps down answers the gets it was confirming instead of dropping them
   (#34).
+- A node locks its data directory, and on Unix syncs the directory when it
+  creates a file in it, so a new file survives power loss (#36).
 
 ## 0.1.0 (2026-12-22)
 
