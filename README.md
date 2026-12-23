@@ -2,7 +2,7 @@
 
 A Raft-replicated key-value store, and the LSM storage engine it is meant to sit on. A deterministic simulator breaks it on purpose with partitions, crashes, clock skew and disk faults, and a linearizability checker verifies every history.
 
-> 2,000 seeds × 20 simulated seconds (about 160 linearizability-checked client ops each) pass at 3 and 5 nodes under drops, duplicates, reordering, partitions, crashes, bit rot, clock drift, GC pauses and lossy client links, and every request still pending when the faults stop is answered within 5 s. Each of the 2 bugs the simulator found is in [BUGS.md](BUGS.md) with its replay seed. A 3-node localhost cluster does 2,426 ops/s at 50/50 reads/writes (p99 24 ms) and 3,151 ops/s at 95/5 (p99 18 ms): see [docs/bench.md](docs/bench.md).
+> 2,000 seeds × 20 simulated seconds (about 160 linearizability-checked client ops each) pass at 3 and 5 nodes under drops, duplicates, reordering, partitions, crashes, bit rot, clock drift, GC pauses and lossy client links, and every request still pending when the faults stop is answered within 5 s. Each of the 2 bugs the simulator found is in [BUGS.md](BUGS.md) with its replay seed. A 3-node localhost cluster on a laptop, with 32 clients, does 3,173 ops/s at 50/50 reads/writes (p99 23 ms) and 4,483 ops/s at 95/5 (p99 15 ms): see [docs/bench.md](docs/bench.md).
 
 **What isn't joined yet:** the replicated store keeps its data in memory, durable through the Raft log (which uses the storage engine's WAL) and snapshots. The LSM engine is complete and crash-tested on its own, but the store doesn't run on it ([#38](https://github.com/Hardik-S/faultline/issues/38)).
 

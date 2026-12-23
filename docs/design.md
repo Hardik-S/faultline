@@ -205,7 +205,8 @@ moment, or that majority would have refused us. The leader serves the
 read from its replica once that has applied through the recorded index.
 A leader serves no reads until an entry of its own term has committed,
 since until then its commit index may be behind what an earlier leader
-committed.
+committed. Over TCP, the gets that arrive in one turn of the node loop
+share a round, since one round proves the same thing for all of them.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
 replica, and 195 of 300 seeds then fail linearizability.
