@@ -4,13 +4,15 @@
 //! opens its session before its first write; gets don't need one.
 
 use crate::frame;
-use crate::server::{EXPIRED, MALFORMED, NOT_LEADER, OK};
+use crate::server::{EXPIRED, MALFORMED, MAX_REQUEST, NOT_LEADER, OK, TOO_BIG};
 use fl_kv::{Command, MAX_IDLE, Op, Reply, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const REQUEST_TOO_BIG: &str = "the request is over 1 MiB";
 
 /// What one node said to a request.
 enum Answer {
@@ -101,6 +103,9 @@ impl Client {
     fn send(&mut self, request: &Request) -> io::Result<Option<Vec<u8>>> {
         let mut unsure = false;
         let req = request.encode();
+        if req.len() > MAX_REQUEST {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, REQUEST_TOO_BIG));
+        }
         let give_up = Instant::now() + self.timeout;
         while Instant::now() < give_up {
             match self.try_node(self.leader, &req) {
@@ -140,6 +145,7 @@ impl Client {
             Some((&OK, answer)) => Ok(Answer::Took(answer.to_vec())),
             Some((&NOT_LEADER, [])) => Ok(Answer::NotLeader),
             Some((&EXPIRED, [])) => Ok(Answer::Expired),
+            Some((&TOO_BIG, [])) => Ok(Answer::Refused(REQUEST_TOO_BIG)),
             Some((&MALFORMED, [])) => {
                 Ok(Answer::Refused("the server could not decode the request"))
             }

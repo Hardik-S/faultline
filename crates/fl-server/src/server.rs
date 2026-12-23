@@ -12,7 +12,8 @@
 //!   session is open (`id: u64 LE`);
 //! - `1`: this node doesn't lead (or can't serve reads yet): try another;
 //! - `2`: the request didn't decode;
-//! - `3`: the command's session doesn't exist, so it was not applied.
+//! - `3`: the command's session doesn't exist, so it was not applied;
+//! - `4`: the request is over `MAX_REQUEST` bytes, so it was not looked at.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
 //! request that loses its leader midway gets no answer, and the client
@@ -58,6 +59,11 @@ pub const OK: u8 = 0;
 pub const NOT_LEADER: u8 = 1;
 pub const MALFORMED: u8 = 2;
 pub const EXPIRED: u8 = 3;
+pub const TOO_BIG: u8 = 4;
+
+/// The biggest client request a node takes. Each becomes one log entry, and
+/// an entry has to fit in one frame, with room to spare, to be replicated.
+pub const MAX_REQUEST: usize = 1 << 20;
 
 /// A running node. Dropping it doesn't stop it; `stop` does.
 pub struct Handle {
@@ -211,7 +217,7 @@ fn node_loop(
         election_timeout: 300 * MS,
         heartbeat: 50 * MS,
         max_batch: 64,
-        max_bytes: 1 << 20,
+        max_bytes: MAX_REQUEST,
     };
     let mut env = OsEnv::new(cfg.id, FileDisk::new(&cfg.dir)?, peers);
     let mut node = Node::open(raft, &mut env)?;
@@ -250,6 +256,9 @@ fn node_loop(
                 }
                 Event::Gone(conn) => {
                     clients.remove(&conn);
+                }
+                Event::Request(conn, req) if req.len() > MAX_REQUEST => {
+                    answer_client(&mut clients, conn, &[TOO_BIG]);
                 }
                 Event::Request(conn, req) => match Request::decode(&req) {
                     None => answer_client(&mut clients, conn, &[MALFORMED]),
@@ -388,6 +397,38 @@ mod tests {
         c.session = u64::MAX;
         c.put(b"k", b"2").unwrap();
         assert_eq!(c.get(b"k").unwrap(), Some(b"2".to_vec()));
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// A request at the limit commits. One over it is refused before it
+    /// reaches the log, by the client and, for a client that sends it
+    /// anyway, by the node: an entry too big for a frame could never be
+    /// replicated, and cost the leader its leadership.
+    #[test]
+    fn requests_over_the_limit_are_refused() {
+        let nodes = cluster("big", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(addrs.clone());
+        let put = |len| {
+            Request::Command(Command {
+                client: 0,
+                seq: 0,
+                op: Op::Put(b"k".to_vec(), vec![7; len]),
+            })
+            .encode()
+        };
+        let room = MAX_REQUEST - put(0).len();
+        c.put(b"k", &vec![7; room]).unwrap();
+        assert_eq!(c.get(b"k").unwrap(), Some(vec![7; room]));
+        let e = c.put(b"k", &vec![7; room + 1]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+
+        let mut s = TcpStream::connect(addrs[0]).unwrap();
+        frame::write(&mut s, &[1]).unwrap();
+        frame::write(&mut s, &put(room + 1)).unwrap();
+        assert_eq!(frame::read(&mut s).unwrap().unwrap(), [TOO_BIG]);
         for node in nodes {
             node.stop().unwrap();
         }
