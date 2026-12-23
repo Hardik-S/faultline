@@ -225,8 +225,9 @@ fn node_loop(
     let mut clients: HashMap<u64, TcpStream> = HashMap::new();
     // Requests proposed here, by `Request::id`: the connection to answer.
     let mut writes: HashMap<(u64, u64), u64> = HashMap::new();
-    // ReadIndex reads started here: read id -> (connection, key).
-    let mut reads: HashMap<u64, (u64, Vec<u8>)> = HashMap::new();
+    // ReadIndex reads started here: read id -> each get it is for, as
+    // (connection, key).
+    let mut reads: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
     // Confirmed reads `(id, index)` waiting for the replica to reach `index`.
     let mut ready: Vec<(u64, u64)> = Vec::new();
 
@@ -241,6 +242,8 @@ fn node_loop(
         };
         // What to propose this turn: `(Request::id, connection, request)`.
         let mut batch: Vec<((u64, u64), u64, Vec<u8>)> = Vec::new();
+        // The gets that arrived this turn: `(connection, key)`.
+        let mut gets: Vec<(u64, Vec<u8>)> = Vec::new();
         for ev in first.into_iter().chain(rx.try_iter().take(1024)) {
             match ev {
                 Event::Peer(from, msg) => {
@@ -264,14 +267,24 @@ fn node_loop(
                     None => answer_client(&mut clients, conn, &[MALFORMED]),
                     Some(Request::Command(Command {
                         op: Op::Get(key), ..
-                    })) => match node.read_index(&mut env) {
-                        Some(id) => {
-                            reads.insert(id, (conn, key));
-                        }
-                        None => answer_client(&mut clients, conn, &[NOT_LEADER]),
-                    },
+                    })) => gets.push((conn, key)),
                     Some(request) => batch.push((request.id(), conn, req)),
                 },
+            }
+        }
+        // One read for all of them: a round that starts now starts after
+        // every one of them arrived, which is all ReadIndex asks. It goes
+        // before the writes, whose fsync would hold it up.
+        if !gets.is_empty() {
+            match node.read_index(&mut env) {
+                Some(id) => {
+                    reads.insert(id, gets);
+                }
+                None => {
+                    for (conn, _) in gets {
+                        answer_client(&mut clients, conn, &[NOT_LEADER]);
+                    }
+                }
             }
         }
         if !batch.is_empty() {
@@ -303,7 +316,7 @@ fn node_loop(
             if index > applied {
                 return true;
             }
-            if let Some((conn, key)) = reads.remove(&id) {
+            for (conn, key) in reads.remove(&id).unwrap_or_default() {
                 let value = replica.kv.get(&key).map(<[u8]>::to_vec);
                 answer_client(&mut clients, conn, &ok(&Reply::Value(value).encode()));
             }
@@ -429,6 +442,34 @@ mod tests {
         frame::write(&mut s, &[1]).unwrap();
         frame::write(&mut s, &put(room + 1)).unwrap();
         assert_eq!(frame::read(&mut s).unwrap().unwrap(), [TOO_BIG]);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// Gets that arrive together share one ReadIndex round, and each client
+    /// still gets the value of its own key.
+    #[test]
+    fn concurrent_gets_each_read_their_own_key() {
+        let nodes = cluster("gets", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let clients: Vec<_> = (0..16u32)
+            .map(|id| {
+                let mut c = crate::client::Client::new(addrs.clone());
+                thread::spawn(move || {
+                    let key = id.to_le_bytes();
+                    for v in 0..20u32 {
+                        c.put(&key, &v.to_le_bytes()).unwrap();
+                        for _ in 0..5 {
+                            assert_eq!(c.get(&key).unwrap(), Some(v.to_le_bytes().to_vec()));
+                        }
+                    }
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().unwrap();
+        }
         for node in nodes {
             node.stop().unwrap();
         }
