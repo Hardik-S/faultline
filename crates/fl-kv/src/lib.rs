@@ -348,6 +348,46 @@ impl Replica {
     }
 }
 
+/// What changed in a stretch of the committed log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Changes {
+    /// Every key written by the entries up to `upto`, in log order. A key
+    /// may be listed though its value stayed the same (a retry, or a cas
+    /// that didn't match): the log alone doesn't say.
+    Keys { upto: u64, keys: Vec<Vec<u8>> },
+    /// Some of those entries are compacted away, so any key may have
+    /// changed by `upto`.
+    Compacted { upto: u64 },
+}
+
+/// What `node` has committed after index `after`: as many whole entries as
+/// it takes for the framed keys to reach `max_bytes`. A node that hasn't committed
+/// that far yet reports nothing.
+pub fn changes(node: &Node, after: u64, max_bytes: usize) -> Changes {
+    let commit = node.commit_index();
+    if after < node.log().base() {
+        return Changes::Compacted { upto: commit };
+    }
+    let (mut upto, mut keys, mut bytes) = (after, Vec::new(), 0);
+    if after >= commit {
+        return Changes::Keys { upto, keys };
+    }
+    let new = (commit - after) as usize;
+    for entry in node.log().entries_from(after + 1, new) {
+        if bytes >= max_bytes {
+            break;
+        }
+        upto += 1;
+        if let Some(Request::Command(cmd)) = Request::decode(&entry.data)
+            && !matches!(cmd.op, Op::Get(_))
+        {
+            bytes += 4 + cmd.op.key().len(); // as `put_bytes` frames it
+            keys.push(cmd.op.key().to_vec());
+        }
+    }
+    Changes::Keys { upto, keys }
+}
+
 // Wire format, in a Raft entry's data: `version: u8 = 2 | tag: u8`, then
 // for `Open` (tag 4) `nonce: u64 LE | idle: u64 LE`, and for a command `client: u64 LE |
 // seq: u64 LE` and the op's byte strings, each `len: u32 LE | bytes`, and
