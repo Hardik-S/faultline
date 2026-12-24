@@ -6,7 +6,7 @@
 //! peer that is down is dropped, which Raft already tolerates.
 //!
 //! The first frame on a connection says who is calling: `0 | id: u32 LE`
-//! for a peer, `1` for a client. A client then sends `fl_kv::Request`s,
+//! for a peer, `1` for a client, `2` for a tail. A client then sends `fl_kv::Request`s,
 //! one at a time, and gets back one frame per request:
 //! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
 //!   session is open (`id: u64 LE`);
@@ -16,6 +16,12 @@
 //! - `2`: the request didn't decode;
 //! - `3`: the command's session doesn't exist, so it was not applied;
 //! - `4`: the request is over `MAX_REQUEST` bytes, so it was not looked at.
+//!
+//! A tail follows the committed log. It sends `after: u64 LE` and gets back
+//! `0 | fl_kv::Changes`: the keys written after that index, possibly none
+//! yet, or that those entries are compacted away. Any node answers, except
+//! one that hears from no leader: cut off, it would go on reporting that
+//! nothing changed. That one says `1`, as above.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
 //! write that loses its leader midway gets no answer, and the client
@@ -54,6 +60,8 @@ enum Event {
     /// A client connected: its id here, and the stream to answer on.
     Client(u64, TcpStream),
     Request(u64, Vec<u8>),
+    /// A tail asks what was committed after an index.
+    Tail(u64, u64),
     Gone(u64),
 }
 
@@ -163,6 +171,21 @@ fn read_loop(conn: u64, mut stream: TcpStream, tx: &Sender<Event>) -> io::Result
                 }
             }
         }
+        [2] => {
+            stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+            if tx.send(Event::Client(conn, stream.try_clone()?)).is_err() {
+                return Ok(());
+            }
+            while let Some(req) = frame::read(&mut stream)? {
+                let Ok(after) = req.try_into() else {
+                    break; // not an index: hang up
+                };
+                let ev = Event::Tail(conn, u64::from_le_bytes(after));
+                if tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        }
         _ => {} // not a hello we know: hang up
     }
     Ok(())
@@ -261,6 +284,14 @@ fn node_loop(
                 }
                 Event::Gone(conn) => {
                     clients.remove(&conn);
+                }
+                Event::Tail(conn, after) => {
+                    let answer = if node.leader().is_some() {
+                        ok(&fl_kv::changes(&node, after, MAX_REQUEST).encode())
+                    } else {
+                        not_leader(&node)
+                    };
+                    answer_client(&mut clients, conn, &answer);
                 }
                 Event::Request(conn, req) if req.len() > MAX_REQUEST => {
                     answer_client(&mut clients, conn, &[TOO_BIG]);
@@ -366,6 +397,7 @@ fn answer_client(clients: &mut HashMap<u64, TcpStream>, conn: u64, answer: &[u8]
 mod tests {
     use super::*;
     use crate::env::{temp_dir, temp_path};
+    use fl_kv::Changes;
 
     pub(crate) fn cluster(name: &str, n: u32) -> Vec<Handle> {
         let listeners: Vec<TcpListener> = (0..n)
@@ -424,6 +456,47 @@ mod tests {
         });
         frame::write(&mut s, &get.encode()).unwrap();
         frame::read(&mut s).unwrap().expect("an answer")
+    }
+
+    /// Asks node `i` what was committed after `after`, as a tail would.
+    fn ask_tail(nodes: &[Handle], i: usize, after: u64) -> Vec<u8> {
+        let mut s = TcpStream::connect(nodes[i].addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        frame::write(&mut s, &[2]).unwrap();
+        frame::write(&mut s, &after.to_le_bytes()).unwrap();
+        frame::read(&mut s).unwrap().expect("an answer")
+    }
+
+    /// Every node, followers too, names the key that was written. Once two
+    /// of the three are gone, the last one hears from no leader and must
+    /// refuse, as it can no longer tell whether anything changed.
+    #[test]
+    fn any_node_answers_a_tail_unless_it_is_cut_off() {
+        let mut nodes = cluster("tail", 3);
+        wait_for_one_leader(&nodes);
+        let mut c = crate::client::Client::new(nodes.iter().map(|n| n.addr).collect());
+        c.put(b"k", b"v").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for i in 0..3 {
+            loop {
+                let answer = ask_tail(&nodes, i, 0);
+                if let Some(Changes::Keys { keys, .. }) = Changes::decode(&answer[1..])
+                    && answer[0] == OK
+                    && keys == [b"k"]
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "node {i}: {answer:?}");
+            }
+        }
+        for node in nodes.drain(1..) {
+            node.stop().unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ask_tail(&nodes, 0, 0) != [NOT_LEADER] {
+            assert!(Instant::now() < deadline, "still answers alone");
+        }
+        nodes.remove(0).stop().unwrap();
     }
 
     #[test]

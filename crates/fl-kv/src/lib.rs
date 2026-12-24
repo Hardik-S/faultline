@@ -360,6 +360,38 @@ pub enum Changes {
     Compacted { upto: u64 },
 }
 
+// On the wire (fl-server): `0 | upto: u64 LE | key*`, each key as in a
+// command, or `1 | upto: u64 LE`.
+impl Changes {
+    pub fn encode(&self) -> Vec<u8> {
+        let (tag, upto, keys) = match self {
+            Changes::Keys { upto, keys } => (0, upto, keys.as_slice()),
+            Changes::Compacted { upto } => (1, upto, &[][..]),
+        };
+        let mut out = vec![tag];
+        out.extend_from_slice(&upto.to_le_bytes());
+        for key in keys {
+            put_bytes(&mut out, key);
+        }
+        out
+    }
+
+    /// `None` for anything that isn't exactly one well-formed answer.
+    pub fn decode(buf: &[u8]) -> Option<Changes> {
+        let mut r = Reader(buf);
+        let (tag, upto) = (r.take(1)?[0], r.u64()?);
+        let mut keys = Vec::new();
+        while !r.0.is_empty() {
+            keys.push(r.bytes()?);
+        }
+        match tag {
+            0 => Some(Changes::Keys { upto, keys }),
+            1 if keys.is_empty() => Some(Changes::Compacted { upto }),
+            _ => None,
+        }
+    }
+}
+
 /// What `node` has committed after index `after`: as many whole entries as
 /// it takes for the framed keys to reach `max_bytes`. A node that hasn't committed
 /// that far yet reports nothing.
@@ -750,5 +782,26 @@ mod tests {
         assert_eq!(Request::decode(&bytes), None, "version 1");
         let unnumbered = cmd(1, 0, put("k", "v")).encode();
         assert_eq!(Request::decode(&unnumbered), None, "seqs start at 1");
+    }
+
+    /// A cut-short list of changes must not pass for a shorter one.
+    #[test]
+    fn changes_round_trip_and_reject_truncation() {
+        let keys = Changes::Keys {
+            upto: 9,
+            keys: vec![b"a".to_vec(), vec![], b"bcd".to_vec()],
+        };
+        for changes in [keys, Changes::Compacted { upto: 9 }] {
+            let bytes = changes.encode();
+            assert_eq!(Changes::decode(&bytes), Some(changes));
+        }
+        let one = Changes::Keys {
+            upto: 9,
+            keys: vec![b"abc".to_vec()],
+        }
+        .encode();
+        for cut in (0..one.len()).filter(|&cut| cut != 9) {
+            assert_eq!(Changes::decode(&one[..cut]), None, "cut at {cut}");
+        }
     }
 }
