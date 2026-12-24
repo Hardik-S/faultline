@@ -6,3 +6,4 @@ pub mod client;
 pub mod env;
 pub mod frame;
 pub mod server;
+pub mod tail;

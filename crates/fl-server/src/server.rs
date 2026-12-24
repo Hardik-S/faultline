@@ -499,6 +499,98 @@ mod tests {
         nodes.remove(0).stop().unwrap();
     }
 
+    /// A tail sees every write in order, though the node it asks is stopped
+    /// halfway. Asking again from an old position gives the same keys.
+    #[test]
+    fn a_tail_follows_the_log_across_a_node_stop() {
+        let mut nodes = cluster("follow", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(addrs.clone());
+        let mut tail = crate::tail::Tail::new(addrs);
+        let mut after = 0;
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for i in 0..40u32 {
+            if i == 20 {
+                nodes.remove(0).stop().unwrap(); // the one the tail asks
+            }
+            c.put(&i.to_le_bytes(), b"v").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seen.len() <= i as usize {
+                assert!(Instant::now() < deadline, "never saw write {i}");
+                match tail.poll(after) {
+                    Ok(Changes::Keys { upto, keys }) => {
+                        seen.extend(keys);
+                        after = upto;
+                    }
+                    Ok(gone) => panic!("nothing was compacted: {gone:?}"),
+                    Err(_) => {} // the stopped node, or no leader yet
+                }
+            }
+        }
+        // A write retried across the stop can be in the log twice.
+        seen.dedup();
+        let written: Vec<Vec<u8>> = (0..40u32).map(|i| i.to_le_bytes().to_vec()).collect();
+        assert_eq!(seen, written);
+        match tail.poll(0).unwrap() {
+            Changes::Keys { mut keys, .. } => {
+                keys.dedup();
+                assert_eq!(keys, written);
+            }
+            gone => panic!("nothing was compacted: {gone:?}"),
+        }
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// The cluster snapshots every 1,000 entries, so a tail starting from 0
+    /// after 1,100 writes is told that it missed some, and can go on from
+    /// the index it is given.
+    #[test]
+    fn a_tail_that_fell_behind_is_told_so() {
+        let nodes = cluster("behind", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let writers: Vec<_> = (0..11u32)
+            .map(|w| {
+                let mut c = crate::client::Client::new(addrs.clone());
+                thread::spawn(move || {
+                    for _ in 0..100 {
+                        c.put(&w.to_le_bytes(), b"v").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let mut tail = crate::tail::Tail::new(addrs.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let upto = loop {
+            if let Ok(Changes::Compacted { upto }) = tail.poll(0) {
+                break upto;
+            }
+            assert!(Instant::now() < deadline, "never told");
+        };
+        assert!(upto >= 1000);
+        crate::client::Client::new(addrs).put(b"new", b"v").unwrap();
+        let mut after = upto;
+        loop {
+            match tail.poll(after) {
+                Ok(Changes::Keys { upto, keys }) => {
+                    if keys.contains(&b"new".to_vec()) {
+                        break;
+                    }
+                    after = upto;
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(Instant::now() < deadline, "never saw the new write");
+        }
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
     #[test]
     fn a_follower_names_the_leader() {
         let nodes = cluster("hint", 3);

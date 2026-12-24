@@ -163,11 +163,7 @@ impl Client {
 
     fn exchange(&mut self, i: usize, req: &[u8]) -> io::Result<Vec<u8>> {
         if self.conns[i].is_none() {
-            let mut c = TcpStream::connect_timeout(&self.addrs[i], self.attempt_timeout)?;
-            c.set_nodelay(true)?;
-            c.set_read_timeout(Some(self.attempt_timeout))?;
-            frame::write(&mut c, &[1])?;
-            self.conns[i] = Some(c);
+            self.conns[i] = Some(connect(self.addrs[i], self.attempt_timeout, 1)?);
         }
         let c = self.conns[i].as_mut().expect("connected above");
         frame::write(c, req)?;
@@ -175,11 +171,21 @@ impl Client {
     }
 }
 
+/// Connects and says what kind of caller this is (see `server`). Reads on
+/// the connection give up after `timeout`.
+pub(crate) fn connect(addr: SocketAddr, timeout: Duration, hello: u8) -> io::Result<TcpStream> {
+    let mut c = TcpStream::connect_timeout(&addr, timeout)?;
+    c.set_nodelay(true)?;
+    c.set_read_timeout(Some(timeout))?;
+    frame::write(&mut c, &[hello])?;
+    Ok(c)
+}
+
 fn unexpected(r: &Reply) -> io::Error {
     bad(&format!("unexpected reply {r:?}"))
 }
 
-fn bad(what: &str) -> io::Error {
+pub(crate) fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
