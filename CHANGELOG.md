@@ -25,6 +25,8 @@
   (#34).
 - A node locks its data directory, and on Unix syncs the directory when it
   creates a file in it, so a new file survives power loss (#36).
+- The committed log can be followed over TCP: `Tail` asks any node which
+  keys changed since an index (#42). leasecache's invalidations use it.
 
 ## 0.1.0 (2026-12-22)
 

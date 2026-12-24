@@ -4,7 +4,7 @@ mod common;
 
 use common::{Cluster, MS};
 use fl_env::Disk;
-use fl_kv::{Applied, Command, Op, Outcome, Replica, Reply, Request};
+use fl_kv::{Applied, Changes, Command, Op, Outcome, Replica, Reply, Request, changes};
 use fl_raft::node::Msg;
 
 fn cmd(client: u64, seq: u64, op: Op) -> Vec<u8> {
@@ -276,4 +276,52 @@ fn a_proposed_batch_commits_in_order() {
         assert_eq!(applied.last().unwrap().index, last);
         assert_eq!(replicas[i].kv.get(b"x"), Some(&b"b"[..]));
     }
+}
+
+/// The log names the keys that committed writes touched, and only those: not
+/// gets, and not a write its leader couldn't commit. Once the log is
+/// compacted, asking from before the cut says so instead of "nothing".
+#[test]
+fn changes_lists_committed_writes_until_they_are_compacted() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let a = open(&mut c, l);
+    let put = |k: &str| Op::Put(k.into(), "v".into());
+    for (seq, op) in [put("x"), Op::Get("y".into()), Op::Delete("z".into())]
+        .into_iter()
+        .enumerate()
+    {
+        let data = cmd(a, seq as u64 + 1, op);
+        c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+    }
+    c.run(100);
+    let commit = c.nodes[l].commit_index();
+    c.isolate(l as u32);
+    let lost = cmd(a, 4, put("lost"));
+    c.nodes[l].propose(&mut c.envs[l], lost).unwrap();
+
+    let keys = |upto, keys: &[&str]| Changes::Keys {
+        upto,
+        keys: keys.iter().map(|k| k.as_bytes().to_vec()).collect(),
+    };
+    for node in &c.nodes {
+        assert_eq!(changes(node, 0, 1000), keys(commit, &["x", "z"]));
+        // x's entry reaches the limit alone, and the next call goes on.
+        assert_eq!(changes(node, 0, 1), keys(commit - 2, &["x"]));
+        assert_eq!(changes(node, commit - 2, 1), keys(commit, &["z"]));
+        for after in [commit, commit + 5, u64::MAX] {
+            assert_eq!(changes(node, after, 1000), keys(after, &[]));
+        }
+    }
+
+    let mut replica = Replica::default();
+    replica.apply(&c.nodes[l]).unwrap();
+    let data = replica.kv.snapshot();
+    c.nodes[l]
+        .take_snapshot(&mut c.envs[l], commit, data)
+        .unwrap();
+    let gone = Changes::Compacted { upto: commit };
+    assert_eq!(changes(&c.nodes[l], commit - 1, 1000), gone);
+    assert_eq!(changes(&c.nodes[l], commit, 1000), keys(commit, &[]));
 }

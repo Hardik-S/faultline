@@ -297,6 +297,26 @@ applied, and gets go through ReadIndex. The blocking client drops a
 connection that timed out, so a late answer can never be read as the
 answer to a later request.
 
+### Following the log
+
+A cache in front of the store has to learn which keys changed. `Tail`
+(fl-server) polls a node for the keys written after a log index, as
+mcsqueal follows MySQL's commit log in *Scaling Memcache at Facebook*.
+Three rules keep it honest:
+- **Only committed entries are reported.** Any node can then answer, a
+  follower too, since a committed entry is the same everywhere.
+- **"Compacted" is a different answer from "nothing".** A tail that asks
+  from before the log's start has missed changes and is told so. A cache
+  must then drop everything.
+- **A node that hears from no leader refuses.** Cut off from the majority,
+  it would report "nothing new" for as long as the partition lasts. A
+  follower notices after an election timeout, and a leader through
+  CheckQuorum.
+
+Keys can be listed although their value didn't change: a retry, or a cas
+that didn't match, is in the log like any other write. The simulator
+doesn't cover the TCP side of this; tests on real sockets do.
+
 ## 5. The simulator's fault model (D7)
 
 Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
