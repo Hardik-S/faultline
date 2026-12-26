@@ -215,18 +215,16 @@ impl Table {
         Ok(None)
     }
 
-    /// Every entry in key order, tombstones included. Checks every block's checksum.
-    pub fn entries(&self, disk: &dyn Disk) -> io::Result<Vec<(Vec<u8>, Value)>> {
-        let mut out = Vec::new();
-        for h in &self.index {
-            let block = self.read_block(disk, h)?;
-            let mut rest = block.as_slice();
-            while !rest.is_empty() {
-                let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt(&self.file))?;
-                out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
-            }
+    /// Walks the entries in key order from the first key at or after `start`.
+    pub fn cursor(&self, start: &[u8]) -> Cursor<'_> {
+        Cursor {
+            table: self,
+            start: start.to_vec(),
+            next_block: self
+                .index
+                .partition_point(|b| b.last_key.as_slice() < start),
+            entries: Vec::new().into_iter(),
         }
-        Ok(out)
     }
 
     fn read_block(&self, disk: &dyn Disk, h: &BlockHandle) -> io::Result<Vec<u8>> {
@@ -235,6 +233,40 @@ impl Table {
             return Err(corrupt(&self.file));
         }
         Ok(block)
+    }
+}
+
+/// A position in a table. Holds one block's entries at a time.
+pub struct Cursor<'a> {
+    table: &'a Table,
+    start: Vec<u8>,
+    next_block: usize,
+    entries: std::vec::IntoIter<(Vec<u8>, Value)>,
+}
+
+impl Cursor<'_> {
+    /// The next entry, tombstones included, or `None` at the end.
+    pub fn next(&mut self, disk: &dyn Disk) -> io::Result<Option<(Vec<u8>, Value)>> {
+        loop {
+            if let Some(entry) = self.entries.next() {
+                return Ok(Some(entry));
+            }
+            let Some(h) = self.table.index.get(self.next_block) else {
+                return Ok(None);
+            };
+            let block = self.table.read_block(disk, h)?;
+            self.next_block += 1;
+            let mut rest = block.as_slice();
+            let mut entries = Vec::new();
+            while !rest.is_empty() {
+                let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt(&self.table.file))?;
+                // Only the first block can have keys before `start`.
+                if k >= self.start.as_slice() {
+                    entries.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                }
+            }
+            self.entries = entries.into_iter();
+        }
     }
 }
 

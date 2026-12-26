@@ -3,11 +3,13 @@
 
 pub mod bloom;
 pub mod manifest;
+pub mod merge;
 pub mod sstable;
 pub mod wal;
 
 use fl_env::Disk;
 use manifest::Manifest;
+use merge::Merge;
 use sstable::{Table, Value};
 use std::collections::BTreeMap;
 use std::io;
@@ -136,22 +138,20 @@ impl Db {
                 "compaction needs at least two live tables",
             ));
         }
-        // Oldest first, so a newer table's entry overwrites an older one's.
-        // ponytail: merges in memory; stream a k-way merge once tables outgrow RAM.
-        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
-        for t in &self.tables[range.clone()] {
-            merged.extend(t.entries(disk)?);
-        }
         let keep_tombstones = range.start > 0;
         let n = self.manifest.next_number();
         let file = table_file(n);
         // A compaction that crashed before its MANIFEST edit may have left part of this file.
         disk.truncate(&file, 0)?;
-        let entries = merged
-            .iter()
-            .filter(|(_, v)| keep_tombstones || v.is_some())
-            .map(|(k, v)| (k.as_slice(), v.as_deref()));
-        sstable::write(disk, &file, entries)?;
+        let newest_first = self.tables[range.clone()].iter().rev();
+        let mut merge = Merge::new(disk, newest_first.map(|t| t.cursor(b"")))?;
+        let mut out = sstable::Writer::new(&file, sstable::BLOCK_SIZE);
+        while let Some((key, value)) = merge.next(disk)? {
+            if keep_tombstones || value.is_some() {
+                out.add(disk, &key, value.as_deref())?;
+            }
+        }
+        out.finish(disk)?;
         let table = Table::open(disk, &file)?;
         let inputs = self.manifest.tables()[range.clone()].to_vec();
         self.manifest.replace(disk, n, &inputs)?;
@@ -195,7 +195,10 @@ impl Db {
     pub fn contents(&self, disk: &dyn Disk) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
         for t in &self.tables {
-            merged.extend(t.entries(disk)?);
+            let mut c = t.cursor(b"");
+            while let Some((k, v)) = c.next(disk)? {
+                merged.insert(k, v);
+            }
         }
         merged.extend(self.mem.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(merged

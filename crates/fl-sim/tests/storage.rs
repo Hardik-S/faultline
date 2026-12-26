@@ -178,10 +178,9 @@ fn power_loss_at_every_step_of_a_flush() {
 }
 
 fn table_keys(disk: &SimDisk, n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    fl_storage::sstable::Table::open(disk, &format!("sst-{n}"))
-        .unwrap()
-        .entries(disk)
-        .unwrap()
+    let t = fl_storage::sstable::Table::open(disk, &format!("sst-{n}")).unwrap();
+    let mut c = t.cursor(b"");
+    std::iter::from_fn(|| c.next(disk).unwrap()).collect()
 }
 
 /// A tombstone must survive a compaction that leaves an older table out, or the
