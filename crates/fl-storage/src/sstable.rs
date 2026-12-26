@@ -43,61 +43,96 @@ pub fn write_with_block_size<'a>(
     entries: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
     block_size: usize,
 ) -> io::Result<()> {
-    let mut out = Vec::new();
-    let mut index = Vec::new();
-    let mut block = Vec::new();
-    let mut hashes = Vec::new();
-    let mut last: Option<&[u8]> = None;
+    let mut w = Writer::new(file, block_size);
     for (key, value) in entries {
-        if last.is_some_and(|l| l >= key) {
-            return Err(invalid_input("SSTable keys must be strictly ascending"));
-        }
-        put_bytes(&mut block, key)?;
-        match value {
-            Some(v) => {
-                block.push(0);
-                put_bytes(&mut block, v)?;
-            }
-            None => block.push(1),
-        }
-        hashes.push(bloom::hash(key));
-        last = Some(key);
-        if block.len() >= block_size {
-            finish_block(&mut out, &mut index, &mut block, key)?;
-        }
+        w.add(disk, key, value)?;
     }
-    if let Some(key) = last.filter(|_| !block.is_empty()) {
-        finish_block(&mut out, &mut index, &mut block, key)?;
-    }
-    let index_offset = out.len() as u64;
-    let filter = bloom::build(&hashes);
-    let index_len = u32::try_from(index.len()).map_err(|_| invalid_input("index over 4 GiB"))?;
-    let filter_len = u32::try_from(filter.len()).map_err(|_| invalid_input("filter over 4 GiB"))?;
-    out.extend_from_slice(&index);
-    out.extend_from_slice(&filter);
-    let meta_crc = crc32c::crc32c(&out[index_offset as usize..]);
-    out.extend_from_slice(&index_offset.to_le_bytes());
-    out.extend_from_slice(&index_len.to_le_bytes());
-    out.extend_from_slice(&filter_len.to_le_bytes());
-    out.extend_from_slice(&meta_crc.to_le_bytes());
-    out.extend_from_slice(&MAGIC.to_le_bytes());
-    disk.append(file, &out)?;
-    disk.sync(file)
+    w.finish(disk)
 }
 
-fn finish_block(
-    out: &mut Vec<u8>,
-    index: &mut Vec<u8>,
-    block: &mut Vec<u8>,
-    last_key: &[u8],
-) -> io::Result<()> {
-    let len = u32::try_from(block.len()).map_err(|_| invalid_input("block over 4 GiB"))?;
-    put_bytes(index, last_key)?;
-    index.extend_from_slice(&(out.len() as u64).to_le_bytes());
-    index.extend_from_slice(&len.to_le_bytes());
-    index.extend_from_slice(&crc32c::crc32c(block).to_le_bytes());
-    out.append(block);
-    Ok(())
+/// Writes a table entry by entry. Each block goes to the disk once it is
+/// full, so only that block, the index and a hash per key are in memory.
+pub struct Writer {
+    file: String,
+    block_size: usize,
+    /// Bytes of finished blocks, which is where the next one starts.
+    offset: u64,
+    block: Vec<u8>,
+    index: Vec<u8>,
+    hashes: Vec<u64>,
+    last: Option<Vec<u8>>,
+}
+
+impl Writer {
+    /// `file` must be empty or missing.
+    pub fn new(file: &str, block_size: usize) -> Writer {
+        Writer {
+            file: file.into(),
+            block_size,
+            offset: 0,
+            block: Vec::new(),
+            index: Vec::new(),
+            hashes: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Keys must come in strictly ascending order.
+    pub fn add(&mut self, disk: &mut dyn Disk, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
+        if self.last.as_deref().is_some_and(|l| l >= key) {
+            return Err(invalid_input("SSTable keys must be strictly ascending"));
+        }
+        put_bytes(&mut self.block, key)?;
+        match value {
+            Some(v) => {
+                self.block.push(0);
+                put_bytes(&mut self.block, v)?;
+            }
+            None => self.block.push(1),
+        }
+        self.hashes.push(bloom::hash(key));
+        self.last = Some(key.to_vec());
+        if self.block.len() >= self.block_size {
+            self.finish_block(disk)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the last block, the index, the filter and the footer, and syncs
+    /// it all. Until this returns, the file isn't a table.
+    pub fn finish(mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        if !self.block.is_empty() {
+            self.finish_block(disk)?;
+        }
+        let filter = bloom::build(&self.hashes);
+        let too_big = |_| invalid_input("index or filter over 4 GiB");
+        let index_len = u32::try_from(self.index.len()).map_err(too_big)?;
+        let filter_len = u32::try_from(filter.len()).map_err(too_big)?;
+        let mut out = self.index;
+        out.extend_from_slice(&filter);
+        let meta_crc = crc32c::crc32c(&out);
+        out.extend_from_slice(&self.offset.to_le_bytes());
+        out.extend_from_slice(&index_len.to_le_bytes());
+        out.extend_from_slice(&filter_len.to_le_bytes());
+        out.extend_from_slice(&meta_crc.to_le_bytes());
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        disk.append(&self.file, &out)?;
+        disk.sync(&self.file)
+    }
+
+    fn finish_block(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        let len = u32::try_from(self.block.len()).map_err(|_| invalid_input("block over 4 GiB"))?;
+        let last_key = self.last.as_deref().expect("a block has a key");
+        put_bytes(&mut self.index, last_key)?;
+        self.index.extend_from_slice(&self.offset.to_le_bytes());
+        self.index.extend_from_slice(&len.to_le_bytes());
+        self.index
+            .extend_from_slice(&crc32c::crc32c(&self.block).to_le_bytes());
+        disk.append(&self.file, &self.block)?;
+        self.offset += u64::from(len);
+        self.block.clear();
+        Ok(())
+    }
 }
 
 struct BlockHandle {

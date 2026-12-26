@@ -146,8 +146,9 @@ fn write_flushes_past_threshold() {
 #[test]
 fn power_loss_at_every_step_of_a_flush() {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
-    let mut died_at_least_once = false;
-    for k in 0..10 {
+    let mut died = 0;
+    // One more than a flush's 10 calls, so the last round completes.
+    for k in 0..=10 {
         let mut disk = SimDisk::default();
         let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
         db.write(&mut disk, &[put("a", "1"), put("b", "1")], false)
@@ -157,7 +158,7 @@ fn power_loss_at_every_step_of_a_flush() {
             .unwrap();
         disk.die_after = Some(k);
         let flushed = db.flush(&mut disk).is_ok();
-        died_at_least_once |= !flushed;
+        died += usize::from(!flushed);
         disk.crash(&mut rng);
         let db = Db::open(&mut disk).unwrap();
         let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
@@ -173,7 +174,7 @@ fn power_loss_at_every_step_of_a_flush() {
             assert_eq!(db.table_count(), 2);
         }
     }
-    assert!(died_at_least_once);
+    assert_eq!(died, 10);
 }
 
 fn table_keys(disk: &SimDisk, n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {

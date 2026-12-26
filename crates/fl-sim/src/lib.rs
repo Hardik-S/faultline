@@ -250,10 +250,10 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
                 .collect();
             let sync = env.rng.random_bool(0.3);
             if env.rng.random_bool(0.1) {
-                // A write plus a flush is at most 8 disk calls, and each
-                // compaction it triggers is 9 more (3 to write the table, 2 to
-                // commit, 4 to empty the inputs).
-                env.disk.die_after = Some(env.rng.random_range(0..32));
+                // A synced write is 4 disk calls, the flush it triggers 10,
+                // and each compaction after that 12, so this reaches past
+                // the end of a second compaction.
+                env.disk.die_after = Some(env.rng.random_range(0..40));
             }
             let result = db.write(&mut env.disk, &batch, sync);
             ("write", env.now, &batch, sync, result.is_ok()).hash(&mut trace);
