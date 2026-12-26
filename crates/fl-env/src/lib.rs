@@ -20,6 +20,11 @@ pub trait Disk {
     fn sync(&mut self, file: &str) -> io::Result<()>;
     /// The whole file, unsynced bytes included. A missing file reads as empty.
     fn read(&self, file: &str) -> io::Result<Vec<u8>>;
+    /// The file's length in bytes, unsynced ones included; 0 if it is missing.
+    fn size(&self, file: &str) -> io::Result<u64>;
+    /// Exactly `len` bytes starting at `offset`. If the file ends before
+    /// that, the error is `UnexpectedEof`.
+    fn read_at(&self, file: &str, offset: u64, len: usize) -> io::Result<Vec<u8>>;
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()>;
 }
 

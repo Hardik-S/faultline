@@ -127,6 +127,19 @@ impl Disk for SimDisk {
             .unwrap_or_default())
     }
 
+    fn size(&self, file: &str) -> io::Result<u64> {
+        Ok(self.files.get(file).map_or(0, |f| f.data.len() as u64))
+    }
+
+    fn read_at(&self, file: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let data = self.files.get(file).map_or(&[][..], |f| &f.data);
+        usize::try_from(offset)
+            .ok()
+            .and_then(|start| data.get(start..start.checked_add(len)?))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    }
+
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
         self.tick()?;
         let f = self.files.entry(file.into()).or_default();

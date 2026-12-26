@@ -442,3 +442,18 @@ fn a_kill_keeps_unsynced_bytes_until_power_is_lost() {
     });
     assert!(lost.count() > 0);
 }
+
+/// `FileDisk` has the same checks in fl-server.
+#[test]
+fn a_ranged_read_returns_all_of_the_range_or_fails() {
+    let mut disk = SimDisk::default();
+    let eof =
+        |r: std::io::Result<Vec<u8>>| r.unwrap_err().kind() == std::io::ErrorKind::UnexpectedEof;
+    assert_eq!(disk.size("f").unwrap(), 0);
+    assert!(eof(disk.read_at("f", 0, 1)), "missing file");
+    disk.append("f", b"hello!").unwrap();
+    assert_eq!(disk.size("f").unwrap(), 6, "unsynced bytes count");
+    assert_eq!(disk.read_at("f", 4, 2).unwrap(), b"o!");
+    assert!(eof(disk.read_at("f", 4, 3)), "past the end");
+    assert!(eof(disk.read_at("f", u64::MAX, 1)), "offset overflows");
+}
