@@ -207,6 +207,10 @@ const FLUSH_BYTES: usize = 256;
 /// (`SimDisk::kill`). Between crashes, lookups must agree with the batches
 /// written so far.
 ///
+/// In a fifth of the runs one bit rots at rest. From then on the engine may
+/// refuse with `InvalidData`, which ends the run, but every answer it does
+/// give must still be right.
+///
 /// Returns a hash of the run's event trace, or a description of the violation.
 pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut env = SimEnv::new(seed);
@@ -219,8 +223,17 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut model = BTreeMap::new();
     let mut durable = 0;
     let mut trace = DefaultHasher::new();
+    let rot_at = env
+        .rng
+        .random_bool(0.2)
+        .then(|| env.rng.random_range(0..STEPS));
+    let mut rotted = None;
 
     for step in 0..STEPS {
+        if rot_at == Some(step) {
+            rotted = env.disk.rot(&mut env.rng);
+        }
+        let detected = |e: &io::Error| rotted.is_some() && e.kind() == io::ErrorKind::InvalidData;
         env.now += env.rng.random_range(1_000..1_000_000);
         let crashed = if env.rng.random_bool(0.05) {
             true
@@ -257,6 +270,7 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
                     false
                 }
                 Err(_) if env.disk.is_dead() => true,
+                Err(e) if detected(&e) => return Ok(trace.finish()),
                 Err(e) => return Err(fail(step, e.to_string())),
             }
         };
@@ -266,11 +280,14 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             } else {
                 env.crash();
             }
-            db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
-                .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
-            let got = db
-                .contents(&env.disk)
-                .map_err(|e| fail(step, format!("read after recovery failed: {e}")))?;
+            db = match Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES) {
+                Err(e) if detected(&e) => return Ok(trace.finish()),
+                r => r.map_err(|e| fail(step, format!("recovery failed: {e}")))?,
+            };
+            let got = match db.contents(&env.disk) {
+                Err(e) if detected(&e) => return Ok(trace.finish()),
+                r => r.map_err(|e| fail(step, format!("read after recovery failed: {e}")))?,
+            };
             let k = recovered_prefix(&log, durable, &got).ok_or_else(|| {
                 fail(
                     step,
@@ -287,9 +304,10 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
         }
         // One more key than is ever written, so some lookups find nothing.
         let key = format!("k{}", env.rng.random_range(0..=16)).into_bytes();
-        let got = db
-            .get(&env.disk, &key)
-            .map_err(|e| fail(step, format!("lookup failed: {e}")))?;
+        let got = match db.get(&env.disk, &key) {
+            Err(e) if detected(&e) => return Ok(trace.finish()),
+            r => r.map_err(|e| fail(step, format!("lookup failed: {e}")))?,
+        };
         if got.as_ref() != model.get(&key) {
             let want = model.get(&key);
             return Err(fail(step, format!("{key:?} is {got:?}, not {want:?}")));
