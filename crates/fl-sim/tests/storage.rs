@@ -392,3 +392,23 @@ fn rot_flips_one_synced_bit() {
         assert_eq!(flipped, 1);
     }
 }
+
+/// Power loss may undo a truncate that wasn't synced, and never one that was.
+#[test]
+fn an_unsynced_truncate_can_come_undone() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(3);
+    let mut after = |sync: bool| {
+        let mut disk = SimDisk::default();
+        disk.append("f", b"old").unwrap();
+        disk.sync("f").unwrap();
+        disk.truncate("f", 0).unwrap();
+        if sync {
+            disk.sync("f").unwrap();
+        }
+        disk.crash(&mut rng);
+        disk.read("f").unwrap()
+    };
+    let unsynced: std::collections::BTreeSet<_> = (0..50).map(|_| after(false)).collect();
+    assert_eq!(Vec::from_iter(unsynced), [b"".to_vec(), b"old".to_vec()]);
+    assert!((0..50).all(|_| after(true).is_empty()));
+}
