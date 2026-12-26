@@ -457,3 +457,45 @@ fn a_ranged_read_returns_all_of_the_range_or_fails() {
     assert!(eof(disk.read_at("f", 4, 3)), "past the end");
     assert!(eof(disk.read_at("f", u64::MAX, 1)), "offset overflows");
 }
+
+/// A scan sees the memtable over the tables, skips deleted keys, starts at
+/// the first key at or after `start`, and reads only as far as it is taken.
+#[test]
+fn a_scan_merges_the_memtable_and_tables() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+    let old: Vec<Op> = (0..5000).map(|i| put(&format!("k{i:04}"), "old")).collect();
+    db.write(&mut disk, &old, false).unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(
+        &mut disk,
+        &[put("k0002", "new"), Op::Delete("k0003".into())],
+        false,
+    )
+    .unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(
+        &mut disk,
+        &[put("k0003x", "mem"), Op::Delete("k0005".into())],
+        false,
+    )
+    .unwrap();
+
+    let before = disk.bytes_read.get();
+    let got: Vec<_> = db
+        .scan(&disk, b"k0001x")
+        .unwrap()
+        .take(4)
+        .map(|r| r.unwrap())
+        .collect();
+    let want = [
+        ("k0002", "new"),
+        ("k0003x", "mem"),
+        ("k0004", "old"),
+        ("k0006", "old"),
+    ];
+    assert_eq!(got, want.map(|(k, v)| (k.into(), v.into())));
+    let read = disk.bytes_read.get() - before;
+    assert!(read < 5000, "read {read} bytes for 4 keys");
+    assert!(db.scan(&disk, b"k9").unwrap().next().is_none());
+}

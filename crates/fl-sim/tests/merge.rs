@@ -1,6 +1,6 @@
 use fl_env::Disk;
 use fl_sim::SimDisk;
-use fl_storage::merge::Merge;
+use fl_storage::merge::{Merge, Source};
 use fl_storage::sstable::{self, Table, Value};
 use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
@@ -31,7 +31,7 @@ fn merging_tables_equals_overwriting_a_map() {
             model.extend(entries);
         }
         let start = vec![rng.random_range(0..62)];
-        let newest_first = tables.iter().rev().map(|t| t.cursor(&start));
+        let newest_first = tables.iter().rev().map(|t| Source::Table(t.cursor(&start)));
         let mut m = Merge::new(&disk, newest_first).unwrap();
         let got: Vec<_> = std::iter::from_fn(|| m.next(&disk).unwrap()).collect();
         let want: Vec<_> = model.into_iter().filter(|(k, _)| *k >= start).collect();
@@ -48,7 +48,7 @@ fn a_merge_reads_as_it_goes() {
         .collect();
     let tables = ["a", "b"].map(|f| table(&mut disk, f, &entries));
     let opened = disk.bytes_read.get();
-    let mut m = Merge::new(&disk, tables.iter().map(|t| t.cursor(b""))).unwrap();
+    let mut m = Merge::new(&disk, tables.iter().map(|t| Source::Table(t.cursor(b"")))).unwrap();
     for i in 1..=1000u64 {
         assert!(m.next(&disk).unwrap().is_some());
         // 33 bytes an entry in each table, and two blocks of 66 ahead.
@@ -67,7 +67,7 @@ fn a_bad_block_ends_the_merge() {
     bytes[300] ^= 1;
     disk.truncate("t", 0).unwrap();
     disk.append("t", &bytes).unwrap();
-    let mut m = Merge::new(&disk, [t.cursor(b"")]).unwrap();
+    let mut m = Merge::new(&disk, [Source::Table(t.cursor(b""))]).unwrap();
     let mut read = 0;
     let e = loop {
         match m.next(&disk) {

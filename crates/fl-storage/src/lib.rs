@@ -9,11 +9,11 @@ pub mod wal;
 
 use fl_env::Disk;
 use manifest::Manifest;
-use merge::Merge;
+use merge::{Merge, Source};
 use sstable::{Table, Value};
 use std::collections::BTreeMap;
 use std::io;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use wal::Wal;
 
 /// D4: the memtable is flushed once it holds this many bytes of keys and values.
@@ -144,7 +144,7 @@ impl Db {
         // A compaction that crashed before its MANIFEST edit may have left part of this file.
         disk.truncate(&file, 0)?;
         let newest_first = self.tables[range.clone()].iter().rev();
-        let mut merge = Merge::new(disk, newest_first.map(|t| t.cursor(b"")))?;
+        let mut merge = Merge::new(disk, newest_first.map(|t| Source::Table(t.cursor(b""))))?;
         let mut out = sstable::Writer::new(&file, sstable::BLOCK_SIZE);
         while let Some((key, value)) = merge.next(disk)? {
             if keep_tombstones || value.is_some() {
@@ -191,20 +191,29 @@ impl Db {
         Ok(None)
     }
 
-    /// Every live key, for checkers. Reads every table in full.
+    /// Every live key at or after `start`, in order, with its value. Reads
+    /// blocks as it goes, so stopping early costs nothing more. An error ends
+    /// the scan.
+    pub fn scan<'a>(
+        &'a self,
+        disk: &'a dyn Disk,
+        start: &[u8],
+    ) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>, Vec<u8>)>> + use<'a>> {
+        let from_start = (Bound::Included(start), Bound::Unbounded);
+        let mem = Source::Memtable(self.mem.range::<[u8], _>(from_start));
+        let tables = self.tables.iter().rev();
+        let tables = tables.map(|t| Source::Table(t.cursor(start)));
+        let mut merge = Merge::new(disk, std::iter::once(mem).chain(tables))?;
+        let entries = std::iter::from_fn(move || merge.next(disk).transpose());
+        Ok(entries.filter_map(|entry| match entry {
+            Ok((key, value)) => Some(Ok((key, value?))), // `None` is deleted
+            Err(e) => Some(Err(e)),
+        }))
+    }
+
+    /// Every live key, for checkers.
     pub fn contents(&self, disk: &dyn Disk) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
-        for t in &self.tables {
-            let mut c = t.cursor(b"");
-            while let Some((k, v)) = c.next(disk)? {
-                merged.insert(k, v);
-            }
-        }
-        merged.extend(self.mem.iter().map(|(k, v)| (k.clone(), v.clone())));
-        Ok(merged
-            .into_iter()
-            .filter_map(|(k, v)| Some((k, v?)))
-            .collect())
+        self.scan(disk, b"")?.collect()
     }
 
     /// Number of live tables.
