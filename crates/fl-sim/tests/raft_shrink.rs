@@ -8,7 +8,6 @@ const STALE: Faults = Faults {
     stale_reads: true,
     snapshot_without_sessions: false,
     no_client_timeout: false,
-    kills: false,
 };
 
 /// A failure lists the faults injected before it, never more than the

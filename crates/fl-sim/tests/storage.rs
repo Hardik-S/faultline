@@ -5,21 +5,21 @@ use rand::SeedableRng;
 
 #[test]
 fn same_seed_same_trace() {
-    assert_eq!(run_storage(7, false, false), run_storage(7, false, false));
-    assert_ne!(run_storage(7, false, false), run_storage(8, false, false));
+    assert_eq!(run_storage(7, false), run_storage(7, false));
+    assert_ne!(run_storage(7, false), run_storage(8, false));
 }
 
 #[test]
 fn crashes_never_lose_acknowledged_writes() {
     for seed in 0..100 {
-        run_storage(seed, false, false).unwrap();
+        run_storage(seed, false).unwrap();
     }
 }
 
 /// The checker has teeth: with fsync lying, some seed must lose an acknowledged write.
 #[test]
 fn lying_fsync_is_caught() {
-    assert!((0..50).any(|seed| run_storage(seed, true, false).is_err()));
+    assert!((0..50).any(|seed| run_storage(seed, true).is_err()));
 }
 
 #[test]

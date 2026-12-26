@@ -188,10 +188,11 @@ const FLUSH_BYTES: usize = 256;
 /// `k` at least the number of batches acknowledged as synced: nothing
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
 ///
-/// With `kills`, half the crashes kill only the process (`SimDisk::kill`).
+/// Half the crashes are power losses, and half kill only the process
+/// (`SimDisk::kill`).
 ///
 /// Returns a hash of the run's event trace, or a description of the violation.
-pub fn run_storage(seed: u64, lying_fsync: bool, kills: bool) -> Result<u64, String> {
+pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut env = SimEnv::new(seed);
     env.disk.lying_fsync = lying_fsync;
     let fail = |step: usize, what: String| format!("seed {seed} step {step}: {what}");
@@ -241,7 +242,7 @@ pub fn run_storage(seed: u64, lying_fsync: bool, kills: bool) -> Result<u64, Str
             }
         };
         if crashed {
-            if kills && env.rng.random_bool(0.5) {
+            if env.rng.random_bool(0.5) {
                 env.disk.kill();
             } else {
                 env.crash();
