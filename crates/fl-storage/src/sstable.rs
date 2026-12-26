@@ -102,64 +102,62 @@ fn finish_block(
 
 struct BlockHandle {
     last_key: Vec<u8>,
-    offset: usize,
+    offset: u64,
     len: usize,
     crc: u32,
 }
 
+/// Holds only the index and the filter in memory. Blocks are read when needed.
 pub struct Table {
-    // ponytail: the whole file is held in memory, because `Disk` only reads whole
-    // files. Add a ranged read to `Disk` when tables outgrow RAM.
-    buf: Vec<u8>,
+    file: String,
+    size: u64,
     index: Vec<BlockHandle>,
-    /// Where the filter sits in `buf`.
-    filter: std::ops::Range<usize>,
+    filter: Vec<u8>,
 }
 
 impl Table {
     /// Checks the footer and the checksum over the index and filter. Block
     /// checksums are checked on each read.
     pub fn open(disk: &dyn Disk, file: &str) -> io::Result<Table> {
-        let buf = disk.read(file)?;
         let bad = || corrupt(file);
-        let footer = buf
-            .len()
-            .checked_sub(FOOTER)
-            .map(|at| &buf[at..])
-            .ok_or_else(bad)?;
-        if u64_at(footer, 20) != MAGIC {
+        let size = disk.size(file)?;
+        let footer_at = size.checked_sub(FOOTER as u64).ok_or_else(bad)?;
+        let footer = disk.read_at(file, footer_at, FOOTER)?;
+        if u64_at(&footer, 20) != MAGIC {
             return Err(bad());
         }
-        let index_offset = usize::try_from(u64_at(footer, 0)).map_err(|_| bad())?;
-        let index_end = index_offset
-            .checked_add(u32_at(footer, 8) as usize)
-            .ok_or_else(bad)?;
-        let filter_end = index_end
-            .checked_add(u32_at(footer, 12) as usize)
-            .ok_or_else(bad)?;
-        // The filter must end exactly where the footer starts.
-        if filter_end != buf.len() - FOOTER {
+        let index_offset = u64_at(&footer, 0);
+        let index_len = u32_at(&footer, 8) as usize;
+        let filter_len = u32_at(&footer, 12) as usize;
+        // The index and filter must fill the gap up to the footer. Checked
+        // before reading them, so a bad length can't ask for a huge buffer.
+        let meta_len = index_len.checked_add(filter_len).ok_or_else(bad)?;
+        if index_offset.checked_add(meta_len as u64) != Some(footer_at) {
             return Err(bad());
         }
-        if crc32c::crc32c(&buf[index_offset..filter_end]) != u32_at(footer, 16) {
+        let mut meta = disk.read_at(file, index_offset, meta_len)?;
+        if crc32c::crc32c(&meta) != u32_at(&footer, 16) {
             return Err(bad());
         }
-        let index = decode_index(&buf[index_offset..index_end], index_offset).ok_or_else(bad)?;
+        let filter = meta.split_off(index_len);
+        let index = decode_index(&meta, index_offset).ok_or_else(bad)?;
         Ok(Table {
-            buf,
+            file: file.into(),
+            size,
             index,
-            filter: index_end..filter_end,
+            filter,
         })
     }
 
     /// Bytes on disk.
-    pub fn size(&self) -> usize {
-        self.buf.len()
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
-    /// `None` if the key isn't in this table; `Some(None)` if it was deleted here.
-    pub fn get(&self, key: &[u8]) -> io::Result<Option<Value>> {
-        if !bloom::may_contain(&self.buf[self.filter.clone()], key) {
+    /// `None` if the key isn't in this table; `Some(None)` if it was deleted
+    /// here. Reads one block, or nothing if the filter rules the key out.
+    pub fn get(&self, disk: &dyn Disk, key: &[u8]) -> io::Result<Option<Value>> {
+        if !bloom::may_contain(&self.filter, key) {
             return Ok(None);
         }
         // Blocks are sorted, so the only block that can hold `key` is the first
@@ -168,13 +166,10 @@ impl Table {
         let Some(h) = self.index.get(i) else {
             return Ok(None);
         };
-        let block = &self.buf[h.offset..h.offset + h.len];
-        if crc32c::crc32c(block) != h.crc {
-            return Err(corrupt("SSTable block"));
-        }
-        let mut rest = block;
+        let block = self.read_block(disk, h)?;
+        let mut rest = block.as_slice();
         while !rest.is_empty() {
-            let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt("SSTable block"))?;
+            let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt(&self.file))?;
             if k == key {
                 return Ok(Some(v.map(<[u8]>::to_vec)));
             }
@@ -186,33 +181,39 @@ impl Table {
     }
 
     /// Every entry in key order, tombstones included. Checks every block's checksum.
-    pub fn entries(&self) -> io::Result<Vec<(Vec<u8>, Value)>> {
+    pub fn entries(&self, disk: &dyn Disk) -> io::Result<Vec<(Vec<u8>, Value)>> {
         let mut out = Vec::new();
         for h in &self.index {
-            let block = &self.buf[h.offset..h.offset + h.len];
-            if crc32c::crc32c(block) != h.crc {
-                return Err(corrupt("SSTable block"));
-            }
-            let mut rest = block;
+            let block = self.read_block(disk, h)?;
+            let mut rest = block.as_slice();
             while !rest.is_empty() {
-                let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt("SSTable block"))?;
+                let (k, v) = decode_entry(&mut rest).ok_or_else(|| corrupt(&self.file))?;
                 out.push((k.to_vec(), v.map(<[u8]>::to_vec)));
             }
         }
         Ok(out)
     }
+
+    fn read_block(&self, disk: &dyn Disk, h: &BlockHandle) -> io::Result<Vec<u8>> {
+        let block = disk.read_at(&self.file, h.offset, h.len)?;
+        if crc32c::crc32c(&block) != h.crc {
+            return Err(corrupt(&self.file));
+        }
+        Ok(block)
+    }
 }
 
 /// Bounds-checks every handle against the data region that precedes the index.
-fn decode_index(mut raw: &[u8], data_end: usize) -> Option<Vec<BlockHandle>> {
+fn decode_index(mut raw: &[u8], data_end: u64) -> Option<Vec<BlockHandle>> {
     let mut index = Vec::new();
     while !raw.is_empty() {
         let last_key = take_bytes(&mut raw)?.to_vec();
-        let offset =
-            usize::try_from(u64::from_le_bytes(take(&mut raw, 8)?.try_into().ok()?)).ok()?;
+        let offset = u64::from_le_bytes(take(&mut raw, 8)?.try_into().ok()?);
         let len = u32::from_le_bytes(take(&mut raw, 4)?.try_into().ok()?) as usize;
         let crc = u32::from_le_bytes(take(&mut raw, 4)?.try_into().ok()?);
-        offset.checked_add(len).filter(|&end| end <= data_end)?;
+        offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= data_end)?;
         index.push(BlockHandle {
             last_key,
             offset,

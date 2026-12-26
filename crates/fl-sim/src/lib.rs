@@ -8,6 +8,7 @@ use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
 use fl_storage::{Db, Op};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -31,6 +32,8 @@ pub struct SimDisk {
     /// truncates. Every later one fails, as if power went out mid-call,
     /// until `crash` brings the node back.
     pub die_after: Option<u32>,
+    /// Bytes returned by reads so far, for tests on what a lookup costs.
+    pub bytes_read: Cell<u64>,
 }
 
 impl SimDisk {
@@ -120,11 +123,7 @@ impl Disk for SimDisk {
     }
 
     fn read(&self, file: &str) -> io::Result<Vec<u8>> {
-        Ok(self
-            .files
-            .get(file)
-            .map(|f| f.data.clone())
-            .unwrap_or_default())
+        self.read_at(file, 0, self.size(file)? as usize)
     }
 
     fn size(&self, file: &str) -> io::Result<u64> {
@@ -136,7 +135,10 @@ impl Disk for SimDisk {
         usize::try_from(offset)
             .ok()
             .and_then(|start| data.get(start..start.checked_add(len)?))
-            .map(<[u8]>::to_vec)
+            .map(|b| {
+                self.bytes_read.update(|n| n + len as u64);
+                b.to_vec()
+            })
             .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
@@ -263,7 +265,7 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
                 .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
             let got = db
-                .contents()
+                .contents(&env.disk)
                 .map_err(|e| fail(step, format!("read after recovery failed: {e}")))?;
             let k = recovered_prefix(&log, durable, &got).ok_or_else(|| {
                 fail(
