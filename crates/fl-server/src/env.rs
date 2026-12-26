@@ -6,7 +6,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::SeedableRng;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -103,6 +103,26 @@ impl Disk for FileDisk {
         }
     }
 
+    fn size(&self, file: &str) -> io::Result<u64> {
+        match fs::metadata(self.dir.join(file)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+            r => Ok(r?.len()),
+        }
+    }
+
+    // ponytail: opens the file on every call; keep read handles next to the
+    // write handles in `files` if that shows up in a benchmark.
+    fn read_at(&self, file: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut f = File::open(self.dir.join(file)).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::ErrorKind::UnexpectedEof.into(),
+            _ => e,
+        })?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; len];
+        f.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
     /// Appends go on at the new end: each one seeks there first.
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
         self.file(file)?.set_len(len)
@@ -196,6 +216,9 @@ mod tests {
         let dir = temp_dir("disk");
         let mut d = FileDisk::new(&dir).unwrap();
         assert!(d.read("f").unwrap().is_empty(), "missing reads as empty");
+        assert_eq!(d.size("f").unwrap(), 0);
+        let eof = |r: io::Result<Vec<u8>>| r.unwrap_err().kind() == io::ErrorKind::UnexpectedEof;
+        assert!(eof(d.read_at("f", 0, 1)), "missing file");
         d.append("f", b"hello ").unwrap();
         assert_eq!(d.read("f").unwrap(), b"hello ", "unsynced bytes are read");
         d.append("f", b"world").unwrap();
@@ -203,6 +226,9 @@ mod tests {
         d.truncate("f", 5).unwrap();
         d.append("f", b"!").unwrap();
         assert_eq!(d.read("f").unwrap(), b"hello!", "append after truncate");
+        assert_eq!(d.size("f").unwrap(), 6, "unsynced bytes count");
+        assert_eq!(d.read_at("f", 4, 2).unwrap(), b"o!");
+        assert!(eof(d.read_at("f", 4, 3)), "past the end");
         d.sync("f").unwrap();
         drop(d);
         assert_eq!(FileDisk::new(&dir).unwrap().read("f").unwrap(), b"hello!");

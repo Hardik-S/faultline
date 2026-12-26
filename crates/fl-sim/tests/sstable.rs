@@ -28,13 +28,17 @@ fn every_key_found_and_gaps_missing() {
         let t = Table::open(&disk, "t").unwrap();
         for (k, v) in &e {
             assert_eq!(
-                t.get(k).unwrap(),
+                t.get(&disk, k).unwrap(),
                 Some(v.clone()),
                 "block size {block_size}"
             );
         }
         for missing in [b"a".as_slice(), b"k01", b"k77", b"k79", b"z"] {
-            assert_eq!(t.get(missing).unwrap(), None, "block size {block_size}");
+            assert_eq!(
+                t.get(&disk, missing).unwrap(),
+                None,
+                "block size {block_size}"
+            );
         }
     }
 }
@@ -43,7 +47,10 @@ fn every_key_found_and_gaps_missing() {
 fn empty_table() {
     let mut disk = SimDisk::default();
     sstable::write(&mut disk, "t", []).unwrap();
-    assert_eq!(Table::open(&disk, "t").unwrap().get(b"k").unwrap(), None);
+    assert_eq!(
+        Table::open(&disk, "t").unwrap().get(&disk, b"k").unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -70,7 +77,7 @@ fn any_bit_flip_is_detected() {
         .collect();
     let want: Vec<_> = {
         let t = Table::open(&disk, "t").unwrap();
-        probes.iter().map(|k| t.get(k).unwrap()).collect()
+        probes.iter().map(|k| t.get(&disk, k).unwrap()).collect()
     };
     for bit in 0..clean.len() * 8 {
         let mut bytes = clean.clone();
@@ -81,7 +88,7 @@ fn any_bit_flip_is_detected() {
             continue;
         };
         for (k, w) in probes.iter().zip(&want) {
-            if let Ok(got) = t.get(k) {
+            if let Ok(got) = t.get(&disk, k) {
                 assert_eq!(&got, w, "bit {bit} flipped, key {k:?} read wrong");
             }
         }
@@ -117,12 +124,45 @@ fn filter_answers_absent_keys_without_reading_blocks() {
     let t = Table::open(&disk, "t").unwrap();
 
     for (k, _) in &e {
-        assert!(t.get(k).is_err(), "present key {k:?} must reach its block");
+        assert!(
+            t.get(&disk, k).is_err(),
+            "present key {k:?} must reach its block"
+        );
     }
     let absent = (0..1000).map(|i| format!("absent-{i}").into_bytes());
-    let skipped = absent.filter(|k| matches!(t.get(k), Ok(None))).count();
+    let skipped = absent
+        .filter(|k| matches!(t.get(&disk, k), Ok(None)))
+        .count();
     assert!(
         skipped >= 970,
         "filter skipped only {skipped} of 1000 block reads"
     );
+}
+
+/// A lookup costs one block, however big the table is, and a key past the
+/// last block costs nothing.
+#[test]
+fn a_lookup_reads_one_block() {
+    let mut disk = SimDisk::default();
+    let keys: Vec<_> = (0..20_000)
+        .map(|i| format!("key{i:06}").into_bytes())
+        .collect();
+    let refs = keys.iter().map(|k| (k.as_slice(), Some(&[7u8; 50][..])));
+    sstable::write(&mut disk, "t", refs).unwrap();
+    let t = Table::open(&disk, "t").unwrap();
+    let opened = disk.bytes_read.get();
+    assert!(
+        opened < t.size() / 20,
+        "open read {opened} of {} bytes",
+        t.size()
+    );
+    for k in keys.iter().step_by(997) {
+        let before = disk.bytes_read.get();
+        assert_eq!(t.get(&disk, k).unwrap(), Some(Some(vec![7; 50])));
+        let read = disk.bytes_read.get() - before;
+        assert!(read < 2 * sstable::BLOCK_SIZE as u64, "read {read} bytes");
+    }
+    let before = disk.bytes_read.get();
+    assert_eq!(t.get(&disk, b"z").unwrap(), None);
+    assert_eq!(disk.bytes_read.get(), before);
 }

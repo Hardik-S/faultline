@@ -137,11 +137,10 @@ impl Db {
             ));
         }
         // Oldest first, so a newer table's entry overwrites an older one's.
-        // ponytail: merges in memory, which is fine while `Table` already holds
-        // whole files in memory; stream a k-way merge once tables outgrow RAM.
+        // ponytail: merges in memory; stream a k-way merge once tables outgrow RAM.
         let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
         for t in &self.tables[range.clone()] {
-            merged.extend(t.entries()?);
+            merged.extend(t.entries(disk)?);
         }
         let keep_tombstones = range.start > 0;
         let n = self.manifest.next_number();
@@ -180,12 +179,12 @@ impl Db {
     }
 
     /// Memtable first, then tables newest first: the first answer found is the latest.
-    pub fn get(&self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    pub fn get(&self, disk: &dyn Disk, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         if let Some(v) = self.mem.get(key) {
             return Ok(v.clone());
         }
         for t in self.tables.iter().rev() {
-            if let Some(v) = t.get(key)? {
+            if let Some(v) = t.get(disk, key)? {
                 return Ok(v);
             }
         }
@@ -193,10 +192,10 @@ impl Db {
     }
 
     /// Every live key, for checkers. Reads every table in full.
-    pub fn contents(&self) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    pub fn contents(&self, disk: &dyn Disk) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
         for t in &self.tables {
-            merged.extend(t.entries()?);
+            merged.extend(t.entries(disk)?);
         }
         merged.extend(self.mem.iter().map(|(k, v)| (k.clone(), v.clone())));
         Ok(merged

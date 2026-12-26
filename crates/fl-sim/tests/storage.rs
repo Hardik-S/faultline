@@ -64,8 +64,8 @@ fn db_round_trip_and_delete() {
     db.write(&mut disk, &[Op::Delete(b"a".into())], true)
         .unwrap();
     let db = Db::open(&mut disk).unwrap();
-    assert_eq!(db.get(b"a").unwrap(), None);
-    assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(db.get(&disk, b"a").unwrap(), None);
+    assert_eq!(db.get(&disk, b"b").unwrap(), Some(b"2".to_vec()));
 }
 
 fn put(k: &str, v: &str) -> Op {
@@ -92,10 +92,10 @@ fn flushed_tables_newest_first() {
     assert_eq!(db.table_count(), 2);
 
     for db in [db, Db::open(&mut disk).unwrap()] {
-        assert_eq!(db.get(b"a").unwrap(), None);
-        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
-        assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
-        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        assert_eq!(db.get(&disk, b"a").unwrap(), None);
+        assert_eq!(db.get(&disk, b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(&disk, b"c").unwrap(), Some(b"3".to_vec()));
+        let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
         assert_eq!(
             all,
             [
@@ -120,11 +120,11 @@ fn orphan_table_from_crashed_flush_is_replaced() {
 
     let mut db = Db::open(&mut disk).unwrap();
     assert_eq!(db.table_count(), 0);
-    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(db.get(&disk, b"a").unwrap(), Some(b"1".to_vec()));
     db.flush(&mut disk).unwrap();
     let db = Db::open(&mut disk).unwrap();
     assert_eq!(db.table_count(), 1);
-    assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(db.get(&disk, b"a").unwrap(), Some(b"1".to_vec()));
 }
 
 /// The 4 MiB default flushes on its own once crossed.
@@ -160,7 +160,7 @@ fn power_loss_at_every_step_of_a_flush() {
         died_at_least_once |= !flushed;
         disk.crash(&mut rng);
         let db = Db::open(&mut disk).unwrap();
-        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
         assert_eq!(
             all,
             [
@@ -179,7 +179,7 @@ fn power_loss_at_every_step_of_a_flush() {
 fn table_keys(disk: &SimDisk, n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     fl_storage::sstable::Table::open(disk, &format!("sst-{n}"))
         .unwrap()
-        .entries()
+        .entries(disk)
         .unwrap()
 }
 
@@ -208,9 +208,9 @@ fn compaction_keeps_tombstones_until_the_oldest_table() {
     assert!(table_keys(&disk, 4).contains(&(b"a".to_vec(), None)));
     assert!(disk.read("sst-2").unwrap().is_empty(), "inputs are emptied");
     let mut db = Db::open(&mut disk).unwrap();
-    assert_eq!(db.get(b"a").unwrap(), None);
+    assert_eq!(db.get(&disk, b"a").unwrap(), None);
     assert_eq!(
-        db.contents().unwrap().into_iter().collect::<Vec<_>>(),
+        db.contents(&disk).unwrap().into_iter().collect::<Vec<_>>(),
         expect
     );
 
@@ -219,7 +219,7 @@ fn compaction_keeps_tombstones_until_the_oldest_table() {
     assert!(table_keys(&disk, 5).iter().all(|(k, _)| k != b"a"));
     let db = Db::open(&mut disk).unwrap();
     assert_eq!(
-        db.contents().unwrap().into_iter().collect::<Vec<_>>(),
+        db.contents(&disk).unwrap().into_iter().collect::<Vec<_>>(),
         expect
     );
 }
@@ -236,8 +236,8 @@ fn compaction_keeps_the_live_wal() {
     db.write(&mut disk, &[put("b", "unflushed")], true).unwrap();
     db.compact(&mut disk, 0..2).unwrap();
     let db = Db::open(&mut disk).unwrap();
-    assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
-    assert_eq!(db.get(b"b").unwrap(), Some(b"unflushed".to_vec()));
+    assert_eq!(db.get(&disk, b"a").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(db.get(&disk, b"b").unwrap(), Some(b"unflushed".to_vec()));
 }
 
 /// Without compaction every flush adds a table for good. With size tiers the
@@ -266,8 +266,8 @@ fn tiered_compaction_bounds_the_table_count() {
         - 1;
     assert!(numbers > 200, "only {numbers} flushes and compactions");
     assert!(most <= 12, "{most} tables live at once");
-    assert_eq!(db.contents().unwrap(), model);
-    assert_eq!(Db::open(&mut disk).unwrap().contents().unwrap(), model);
+    assert_eq!(db.contents(&disk).unwrap(), model);
+    assert_eq!(Db::open(&mut disk).unwrap().contents(&disk).unwrap(), model);
 }
 
 /// Power loss at each disk call of a compaction in turn. Either the inputs or
@@ -297,7 +297,7 @@ fn power_loss_at_every_step_of_a_compaction() {
             (b"b".to_vec(), b"3".to_vec()),
             (b"c".to_vec(), b"2".to_vec()),
         ];
-        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
         assert_eq!(all, expect, "power lost after {k} disk calls");
         // A compaction retried after the crash must work too.
         if db.table_count() == 3 {
@@ -305,7 +305,7 @@ fn power_loss_at_every_step_of_a_compaction() {
         }
         let db = Db::open(&mut disk).unwrap();
         assert_eq!(db.table_count(), 2);
-        let all: Vec<_> = db.contents().unwrap().into_iter().collect();
+        let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
         assert_eq!(all, expect, "after retrying, power lost after {k} calls");
     }
     assert!(died >= 5, "power was lost in only {died} of the runs");
@@ -441,4 +441,19 @@ fn a_kill_keeps_unsynced_bytes_until_power_is_lost() {
         disk.read("f").unwrap() != b"unsynced"
     });
     assert!(lost.count() > 0);
+}
+
+/// `FileDisk` has the same checks in fl-server.
+#[test]
+fn a_ranged_read_returns_all_of_the_range_or_fails() {
+    let mut disk = SimDisk::default();
+    let eof =
+        |r: std::io::Result<Vec<u8>>| r.unwrap_err().kind() == std::io::ErrorKind::UnexpectedEof;
+    assert_eq!(disk.size("f").unwrap(), 0);
+    assert!(eof(disk.read_at("f", 0, 1)), "missing file");
+    disk.append("f", b"hello!").unwrap();
+    assert_eq!(disk.size("f").unwrap(), 6, "unsynced bytes count");
+    assert_eq!(disk.read_at("f", 4, 2).unwrap(), b"o!");
+    assert!(eof(disk.read_at("f", 4, 3)), "past the end");
+    assert!(eof(disk.read_at("f", u64::MAX, 1)), "offset overflows");
 }

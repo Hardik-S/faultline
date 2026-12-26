@@ -45,7 +45,7 @@ exactly on a laptop. Collections that are iterated use `BTreeMap`, never
 
 ### The `Disk` contract
 
-`Disk` (`append`, `sync`, `read`, `truncate`) is deliberately weaker than
+`Disk` (`append`, `sync`, `truncate`, and reads of a file or part of one) is deliberately weaker than
 a POSIX filesystem: **there is no rename and no delete.** Appended bytes
 are volatile until `sync`. On a crash, `SimDisk` keeps the synced bytes
 plus a random prefix of the unsynced ones, and half the time flips a bit
@@ -100,7 +100,9 @@ tombstone. At 4 MiB the memtable is flushed to an SSTable
 (`sstable.rs`): 4 KiB data blocks, then a sparse index with one entry per
 block (its last key, offset, length and CRC32C), then a bloom filter at
 10 bits per key with 7 hashes (under 1% false positives; tombstones are
-in it too). The footer checksums the index and filter and ends in a magic
+in it too). An open table keeps only the index and filter in memory; a
+lookup reads the one block that can hold the key, or none if the filter
+says it isn't there. The footer checksums the index and filter and ends in a magic
 number. Tables are immutable. A flipped bit anywhere in a
 table is reported as an error, never read back as data.
 
@@ -140,6 +142,10 @@ call of a write, a flush or a compaction fail, as if power went out
 mid-call. After each recovery, the contents must equal the first `k`
 batches, for some `k` at least the number acknowledged as synced: nothing
 acknowledged is lost, no batch is half applied, nothing is reordered.
+Between crashes, one lookup per step must agree with the batches so far.
+In a fifth of the runs one synced bit rots: from then on the engine may
+refuse with an error, but an answer it gives must still be right. With
+the block checksum check removed, 9 of 2,000 seeds fail.
 2,000 seeds × 500 steps pass in CI. With `--lying-fsync`, every seed in
 0..20 fails, which shows the check isn't vacuous.
 
