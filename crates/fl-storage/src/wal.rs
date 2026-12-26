@@ -41,12 +41,21 @@ impl Wal {
     /// A marker is written only after its sync returned, so it never claims
     /// bytes that weren't durable, and a torn tail has no marker after it
     /// that covers it.
+    ///
+    /// Everything returned is durable. If the last process was killed, not
+    /// cut off by power loss, the file can end in records it never synced:
+    /// the OS had them, and they read back fine. A caller that trusted them
+    /// could ack an entry, or stand by a vote, that a power loss then takes.
+    /// So `open` syncs them. An empty file is synced as well, or a truncate
+    /// that emptied it could still be undone.
     pub fn open(disk: &mut dyn Disk, file: &str) -> io::Result<(Wal, Vec<Vec<u8>>)> {
         let buf = disk.read(file)?;
         let mut records = Vec::new();
         let mut pos = 0;
+        let mut marked = true;
         while let Some((frame, size)) = decode(&buf[pos..]) {
             pos += size;
+            marked = matches!(frame, Frame::Synced(_));
             if let Frame::Record(payload) = frame {
                 records.push(payload.to_vec());
             }
@@ -69,16 +78,17 @@ impl Wal {
                 ));
             }
             disk.truncate(file, pos as u64)?;
-            disk.sync(file)?;
         }
-        let len = pos as u64;
-        Ok((
-            Wal {
-                file: file.into(),
-                len,
-            },
-            records,
-        ))
+        let mut wal = Wal {
+            file: file.into(),
+            len: pos as u64,
+        };
+        if marked {
+            disk.sync(file)?;
+        } else {
+            wal.sync(disk)?;
+        }
+        Ok((wal, records))
     }
 
     /// Bytes in the file, synced or not, sync markers included.

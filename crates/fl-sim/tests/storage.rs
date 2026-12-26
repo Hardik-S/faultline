@@ -43,8 +43,8 @@ fn replay_stops_at_first_bad_record_and_truncates() {
     );
     assert_eq!(
         disk.read("w").unwrap().len(),
-        second,
-        "torn tail is truncated"
+        second + 16,
+        "torn tail is truncated, and what is left gets a sync marker"
     );
 }
 
@@ -411,6 +411,21 @@ fn an_unsynced_truncate_can_come_undone() {
     let unsynced: std::collections::BTreeSet<_> = (0..50).map(|_| after(false)).collect();
     assert_eq!(Vec::from_iter(unsynced), [b"".to_vec(), b"old".to_vec()]);
     assert!((0..50).all(|_| after(true).is_empty()));
+}
+
+/// A killed process leaves records it wrote but never synced. Once `open`
+/// has returned them, no power loss may take them back.
+#[test]
+fn replayed_records_are_durable() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(5);
+    for _ in 0..50 {
+        let (mut disk, _) = wal_with(&[b"one", b"two", b"three"], 1);
+        disk.kill();
+        let (_, before) = Wal::open(&mut disk, "w").unwrap();
+        assert_eq!(before.len(), 3);
+        disk.crash(&mut rng);
+        assert_eq!(Wal::open(&mut disk, "w").unwrap().1, before);
+    }
 }
 
 /// Killing the process loses nothing by itself, but makes nothing durable.

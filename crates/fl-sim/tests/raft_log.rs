@@ -133,6 +133,25 @@ fn compaction_past_the_end_or_on_a_conflict_empties_the_log() {
     );
 }
 
+/// Killed between writing an entry and syncing it, a node comes back with
+/// the entry. When the leader sends it again there is nothing to write, and
+/// the node acks it. So it must be durable by then.
+#[test]
+fn an_entry_read_back_after_a_kill_survives_power_loss() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(10);
+    for _ in 0..50 {
+        let mut disk = SimDisk::default();
+        let mut log = Log::open(&mut disk).unwrap();
+        disk.die_after = Some(1); // the append, then no sync
+        assert!(log.append(&mut disk, 0, &[e(1, "a")]).is_err());
+        disk.kill();
+        let mut log = Log::open(&mut disk).unwrap();
+        log.append(&mut disk, 0, &[e(1, "a")]).unwrap();
+        disk.crash(&mut rng);
+        assert_eq!(Log::open(&mut disk).unwrap().last_index(), 1);
+    }
+}
+
 /// Power fails at each disk call of a compaction in turn, twice over (so
 /// both files take a turn as the new one). Afterwards the log is the old
 /// one or the compacted one, never a mix or a loss, and the compacted one

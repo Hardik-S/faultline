@@ -22,6 +22,25 @@ fn survives_a_crash_once_set_returns() {
     }
 }
 
+/// Killed between writing a vote and syncing it, a node comes back with the
+/// vote. Asked again, it grants it at once, as nothing changes. So the vote
+/// must be durable by then, or a power loss lets the node vote twice.
+#[test]
+fn a_vote_read_back_after_a_kill_survives_power_loss() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(4);
+    for _ in 0..50 {
+        let mut disk = SimDisk::default();
+        let mut s = Stable::open(&mut disk).unwrap();
+        disk.die_after = Some(1); // the append, then no sync
+        assert!(s.set(&mut disk, hs(1, Some(2))).is_err());
+        disk.kill();
+        let mut s = Stable::open(&mut disk).unwrap();
+        s.set(&mut disk, hs(1, Some(2))).unwrap();
+        disk.crash(&mut rng);
+        assert_eq!(Stable::open(&mut disk).unwrap().state(), hs(1, Some(2)));
+    }
+}
+
 /// The two moves that would let a node elect two leaders in one term.
 #[test]
 fn refuses_to_go_back_or_vote_twice() {
