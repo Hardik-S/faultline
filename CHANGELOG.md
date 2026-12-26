@@ -27,6 +27,9 @@
   creates a file in it, so a new file survives power loss (#36).
 - The committed log can be followed over TCP: `Tail` asks any node which
   keys changed since an index (#42). leasecache's invalidations use it.
+- A node that was killed and restarted syncs the log records it reads back
+  before relying on them (#44, BUGS.md #3). The campaigns now kill
+  processes as well as cutting the power.
 
 ## 0.1.0 (2026-12-22)
 
