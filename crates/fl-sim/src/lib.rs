@@ -204,7 +204,8 @@ const FLUSH_BYTES: usize = 256;
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
 ///
 /// Half the crashes are power losses, and half kill only the process
-/// (`SimDisk::kill`).
+/// (`SimDisk::kill`). Between crashes, lookups must agree with the batches
+/// written so far.
 ///
 /// Returns a hash of the run's event trace, or a description of the violation.
 pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
@@ -214,6 +215,8 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
         .map_err(|e| fail(0, e.to_string()))?;
     let mut log: Vec<Vec<Op>> = Vec::new();
+    // What `log` adds up to.
+    let mut model = BTreeMap::new();
     let mut durable = 0;
     let mut trace = DefaultHasher::new();
 
@@ -241,6 +244,7 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             }
             let result = db.write(&mut env.disk, &batch, sync);
             ("write", env.now, &batch, sync, result.is_ok()).hash(&mut trace);
+            fl_storage::apply(&mut model, batch.iter().cloned());
             // Logged even if the write failed: it may have reached the disk, so
             // recovery may or may not show it, but never ahead of older batches.
             log.push(batch);
@@ -277,8 +281,18 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
                 )
             })?;
             log.truncate(k);
+            model = got;
             durable = k;
             ("crash", env.now, k).hash(&mut trace);
+        }
+        // One more key than is ever written, so some lookups find nothing.
+        let key = format!("k{}", env.rng.random_range(0..=16)).into_bytes();
+        let got = db
+            .get(&env.disk, &key)
+            .map_err(|e| fail(step, format!("lookup failed: {e}")))?;
+        if got.as_ref() != model.get(&key) {
+            let want = model.get(&key);
+            return Err(fail(step, format!("{key:?} is {got:?}, not {want:?}")));
         }
     }
     Ok(trace.finish())
