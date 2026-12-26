@@ -119,12 +119,20 @@ struct Slot {
 }
 
 impl Slot {
-    /// Power loss: the node is gone, its disk keeps what it synced plus a
-    /// torn tail, and it restarts within a second.
-    fn lose_power(&mut self, now: Nanos, rng: &mut ChaCha8Rng) {
+    /// The node is gone, and restarts within a second. After power loss its
+    /// disk keeps what it synced plus a torn tail. Half the time only the
+    /// process dies, and the OS keeps the rest too. Returns which it was, for
+    /// the fault log.
+    fn go_down(&mut self, now: Nanos, rng: &mut ChaCha8Rng) -> &'static str {
         self.node = None;
-        self.disk.crash(rng);
+        let killed = rng.random_bool(0.5);
+        if killed {
+            self.disk.kill();
+        } else {
+            self.disk.crash(rng);
+        }
         self.restart_at = now + rng.random_range(MS..1_000 * MS);
+        if killed { "kill" } else { "crash" }
     }
 }
 
@@ -240,7 +248,8 @@ fn config(id: NodeId, n: u32, max_batch: usize, max_bytes: usize) -> Config {
 /// dropped, 5% duplicated, 0.1 ms to 100 ms heavy-tailed delays), crashing a
 /// random node on 1% of events for up to a second: half the time at once,
 /// between two calls into it, and half the time inside a later call, at one
-/// of its next 16 disk operations. Each seed draws an
+/// of its next 16 disk operations. Half the crashes are power losses, and
+/// half kill only the process. Each seed draws an
 /// AppendEntries batch size from 1 to 64. On a fifth of crashes, if no disk
 /// has rotted yet this run, one bit of the victim's synced data flips before
 /// it restarts (D7): the node must refuse to open it, and it then stays down,
@@ -617,7 +626,7 @@ fn run(
             // Power went out inside this call. What it had sent by then is
             // on the network all the same.
             Err(_) if slots[id as usize].disk.is_dead() => {
-                slots[id as usize].lose_power(now, &mut rng);
+                slots[id as usize].go_down(now, &mut rng);
                 ("power", now, id).hash(&mut trace);
             }
             r => r.map_err(|e| fail(now, format!("node {id}: {e}")))?,
@@ -744,7 +753,7 @@ fn run(
                 };
                 match node.take_snapshot(&mut env, applied, data) {
                     Err(_) if slot.disk.is_dead() => {
-                        slot.lose_power(now, &mut rng);
+                        slot.go_down(now, &mut rng);
                         ("power", now, id).hash(&mut trace);
                         continue;
                     }
@@ -787,15 +796,15 @@ fn run(
                 victim.disk.die_after = Some(calls);
                 ("arm", now, v, calls).hash(&mut trace);
                 log.push(format!(
-                    "t={}ms node {v} will lose power after {calls} more disk calls",
+                    "t={}ms node {v} will go down after {calls} more disk calls",
                     now / MS
                 ));
             } else if victim.node.is_some() {
-                victim.lose_power(now, &mut rng);
+                let how = victim.go_down(now, &mut rng);
                 ("crash", now).hash(&mut trace);
                 let back = victim.restart_at / MS;
                 log.push(format!(
-                    "t={}ms crash node {v}, back at t={back}ms",
+                    "t={}ms {how} node {v}, back at t={back}ms",
                     now / MS
                 ));
                 if rotted.is_none() && rng.random_bool(0.2) && room(log) {

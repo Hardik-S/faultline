@@ -48,3 +48,28 @@ that the checks have teeth are not listed; only bugs that were really there.
   and the campaign takes that node out. A torn tail has no such marker
   after it, so it is still truncated. 2,000 seeds pass with `--rot` at 3
   and 5 nodes.
+
+## 3. A restarted node relied on records that were never synced
+
+- **Replay:** at c6a566e, `fl-sim --kills --seeds 0..2000`: 824 seeds fail.
+  With `--raft 3`, 12 of 2,000 fail, and with `--raft 5`, 21. Two of them:
+  - storage seed 3: `step 42: recovered state is no prefix of batches
+    41..=41`;
+  - `--raft 3` seed 124: `t=5906ms: node 2: raft log starts after 27, past
+    the snapshot at 0`.
+- **Profile:** the usual campaigns, but half the crashes kill only the
+  process: the restarted one reads back everything written, synced or not,
+  and a later power loss can still take what wasn't synced.
+- **Root cause:** `Wal::open` returned every intact record without asking
+  whether it was durable. A node killed between writing and syncing came
+  back with the record and carried on as if it had synced it. In seed 124
+  that record was a snapshot: the node compacted its log behind it, and the
+  power loss took the snapshot but not the compaction. An entry the leader
+  sends again, or a vote asked for again, goes the same way: it is already
+  there, so nothing is written or synced, and the node acks it.
+- **Why it hid:** the simulator's only crash was power loss, after which
+  whatever is left on the disk is durable.
+- **Fix:** 60255f7. `Wal::open` syncs what it replays before returning it.
+  `an_entry_read_back_after_a_kill_survives_power_loss` and
+  `a_vote_read_back_after_a_kill_survives_power_loss` pin down the two cases
+  the campaign has to be lucky to hit.

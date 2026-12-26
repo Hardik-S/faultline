@@ -16,6 +16,9 @@ use std::io;
 struct File {
     data: Vec<u8>,
     synced: usize,
+    /// What a truncate cut into since the last sync: the synced bytes as they
+    /// were, which are still on the disk until the truncate is synced too.
+    before_cut: Option<Vec<u8>>,
 }
 
 /// In-memory disk with crash semantics. BTreeMap, not HashMap: iteration order must not depend on the process.
@@ -33,8 +36,16 @@ pub struct SimDisk {
 impl SimDisk {
     /// Power loss. Each file keeps its synced bytes plus a random prefix of the
     /// unsynced ones, and half the time one bit of that kept tail is flipped (a torn write).
+    /// A truncate that wasn't synced is undone half the time, and what was
+    /// appended after it is then lost with it.
     pub fn crash(&mut self, rng: &mut impl Rng) {
         for f in self.files.values_mut() {
+            if let Some(old) = f.before_cut.take()
+                && rng.random_bool(0.5)
+            {
+                f.synced = old.len();
+                f.data = old;
+            }
             let keep = rng.random_range(f.synced..=f.data.len());
             f.data.truncate(keep);
             if keep > f.synced && rng.random_bool(0.5) {
@@ -43,6 +54,13 @@ impl SimDisk {
             }
             f.synced = keep;
         }
+        self.die_after = None;
+    }
+
+    /// The process dies but the machine stays up. The OS still has every byte
+    /// written, so a restart reads all of it, synced or not. What wasn't
+    /// synced still isn't: a later `crash` can take it.
+    pub fn kill(&mut self) {
         self.die_after = None;
     }
 
@@ -96,6 +114,7 @@ impl Disk for SimDisk {
         let f = self.files.entry(file.into()).or_default();
         if !self.lying_fsync {
             f.synced = f.data.len();
+            f.before_cut = None;
         }
         Ok(())
     }
@@ -111,6 +130,9 @@ impl Disk for SimDisk {
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
         self.tick()?;
         let f = self.files.entry(file.into()).or_default();
+        if (len as usize) < f.synced && f.before_cut.is_none() {
+            f.before_cut = Some(f.data[..f.synced].to_vec());
+        }
         f.data.truncate(len as usize);
         f.synced = f.synced.min(f.data.len());
         Ok(())
@@ -166,6 +188,9 @@ const FLUSH_BYTES: usize = 256;
 /// `k` at least the number of batches acknowledged as synced: nothing
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
 ///
+/// Half the crashes are power losses, and half kill only the process
+/// (`SimDisk::kill`).
+///
 /// Returns a hash of the run's event trace, or a description of the violation.
 pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
     let mut env = SimEnv::new(seed);
@@ -217,7 +242,11 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             }
         };
         if crashed {
-            env.crash();
+            if env.rng.random_bool(0.5) {
+                env.disk.kill();
+            } else {
+                env.crash();
+            }
             db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
                 .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
             let got = db

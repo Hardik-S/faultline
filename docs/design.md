@@ -49,7 +49,9 @@ exactly on a laptop. Collections that are iterated use `BTreeMap`, never
 a POSIX filesystem: **there is no rename and no delete.** Appended bytes
 are volatile until `sync`. On a crash, `SimDisk` keeps the synced bytes
 plus a random prefix of the unsynced ones, and half the time flips a bit
-in that kept tail (a torn write). Every crash-safety argument below is
+in that kept tail (a torn write). A truncate that wasn't synced may come
+undone. If only the process is killed, everything written is still there,
+but what wasn't synced can go in a later power loss. Every crash-safety argument below is
 made against that contract. That is why log compaction and snapshot
 switching use a commit-point record instead of the usual write-then-rename.
 
@@ -84,7 +86,9 @@ the WAL appends and syncs a small frame (`len = u32::MAX`) holding the
 file length that sync made durable. On open, a bad frame with a valid
 marker after it claiming more bytes than the bad frame's offset is rot,
 and `open` fails with `InvalidData`. Otherwise it is a torn tail and is
-truncated. A marker is written only after its sync returned, so it never
+truncated. Whatever `open` returns, it first syncs: a killed process may
+have left records it never synced, and a caller would take them for
+durable (BUGS.md #3). A marker is written only after its sync returned, so it never
 claims bytes that weren't durable. This costs a second fsync per sync,
 which shows up in the benchmarks ([bench.md](bench.md)); D12 says why
 one can't do it.
@@ -209,7 +213,7 @@ committed. Over TCP, the gets that arrive in one turn of the node loop
 share a round, since one round proves the same thing for all of them.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 195 of 300 seeds then fail linearizability.
+replica, and 196 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -228,7 +232,7 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 224 of 300 seeds at 3 nodes.
+  `--snapshot-without-sessions` fails on 215 of 300 seeds at 3 nodes.
 - **Durability:** the latest snapshot is the last intact record of a
   WAL-framed file, so a crash mid-save keeps the old one. Each save first
   switches to a second file (`fl_raft::latest`): it copies the current
@@ -258,7 +262,7 @@ enough to matter.
   suffix that matches at the snapshot's index. Its `Replica` loads the new state on its next
   `apply`, the same path a restart takes. In CI's campaigns every node
   snapshots every 5 to 40 entries, and followers install snapshots about
-  5,400 times per 2,000 seeds at 3 nodes and about 14,100 at 5, in chunks
+  5,600 times per 2,000 seeds at 3 nodes and about 14,300 at 5, in chunks
   of 16 to 512 bytes. Without the follower's check that a chunk starts
   where the last one ended, 110 of 300 seeds fail at 5 nodes.
 
@@ -273,7 +277,7 @@ seq and reply. A retry of an
 applied request gets the saved reply, and an older seq is a late
 duplicate that changes nothing. This is what makes retries safe when a
 leader dies after committing but before answering. The teeth:
-`--retry-new-seq` gives each retry a fresh seq, and 246 of 300 seeds then
+`--retry-new-seq` gives each retry a fresh seq, and 227 of 300 seeds then
 fail linearizability.
 
 **Expiry (D11).** A session unused for more log entries than its limit is
@@ -288,7 +292,7 @@ unanswered, the outcome is unknown and the caller gets an error.
 
 In the campaign clients come and go and limits are 5 to 40 entries, so
 sessions expire while retries are in flight: over 2,000 seeds at 3 nodes,
-2,716 requests were given up that way. The history keeps them as pending,
+2,682 requests were given up that way. The history keeps them as pending,
 free to have happened or not.
 
 Over TCP (`fl-server`) the same protocol runs as frames: a node that
@@ -326,8 +330,9 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   partition changes: it heals, or one link is cut one way, or one node is
   cut off both ways, or the cluster splits in two.
 - **Crashes:** a random node crashes on 1% of events and restarts up to a
-  second later, keeping only what it synced (plus torn tails). Half of
-  them strike between two calls into the node. The other half strike
+  second later. Half the crashes are power losses, which keep only what it
+  synced (plus torn tails). The other half kill the process, and the OS
+  keeps the rest for now. Half of them strike between two calls into the node. The other half strike
   inside one, at any of the node's next 16 disk calls, and what it had
   sent by then stays sent.
 - **Bit rot:** on a fifth of the first kind, if no disk has rotted yet
@@ -341,7 +346,7 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   much of it stale.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
   with a 300 ms timeout and retries elsewhere. A client stays with the node
-  that last answered it. That makes about 160 ops per run at 3 nodes.
+  that last answered it. That makes about 170 ops per run at 3 nodes.
   Before one request in ten, a client leaves and a new one takes its
   place, with a session that may go only 5 to 40 log entries unused.
 
@@ -404,7 +409,7 @@ answered within 5 s, or the run fails as "not live". 5 s covers the
 slowest recovery the faults allow: a crashed node is back within 1 s, a
 pause ends within 0.5 s, and then an election takes a few timeouts and a
 client retries every 0.3 s. A rotted node stays down, and the majority
-left must still answer. Over 2,000 seeds at 3 nodes, 5,847 requests were
+left must still answer. Over 2,000 seeds at 3 nodes, 5,828 requests were
 in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker
@@ -429,10 +434,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 299 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 195 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 246 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 224 / 300 |
+| `--lying-fsync` | forgotten votes and log entries | 288 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 196 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 227 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 215 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
@@ -444,5 +449,6 @@ disk call of a vote and of an append in turn, and checks that whatever
 was sent is still true after the restart. It catches the bug every time.
 
 Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
-only what was really wrong: a checker bug (#1) and a durability bug
-where bit rot was truncated as a torn tail (#2).
+only what was really wrong: a checker bug (#1), and two durability bugs,
+bit rot truncated as a torn tail (#2) and records trusted after a restart
+though they were never synced (#3).

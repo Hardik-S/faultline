@@ -40,6 +40,9 @@ impl FileDisk {
             ),
             TryLockError::Error(e) => e,
         })?;
+        // The last process may have been killed between creating a file and
+        // syncing its name. The file exists now, so `file` won't sync it.
+        sync_dir(&dir)?;
         Ok(FileDisk {
             dir,
             _lock: lock,
