@@ -32,6 +32,8 @@
   processes as well as cutting the power.
 - An open SSTable keeps only its index and filter in memory, and a lookup
   reads one block (#46). The storage campaign checks lookups and rots bits.
+- Compaction merges its inputs a block at a time instead of in memory, and
+  `Db::scan` walks live keys in order from any start (#48).
 
 ## 0.1.0 (2026-12-22)
 
