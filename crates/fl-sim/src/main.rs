@@ -1,4 +1,4 @@
-//! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES [--retry-new-seq]
+//! `fl-sim --seeds A..B [--lying-fsync] [--kills] [--raft NODES [--retry-new-seq]
 //! [--stale-reads] [--snapshot-without-sessions] [--no-client-timeout]
 //! [--max-faults K]]`:
 //! runs each seed of the storage crash campaign, or with `--raft` the Raft
@@ -34,6 +34,7 @@ fn main() {
         stale_reads: has("--stale-reads"),
         snapshot_without_sessions: has("--snapshot-without-sessions"),
         no_client_timeout: has("--no-client-timeout"),
+        kills: has("--kills"),
     };
     let max_faults: Option<usize> =
         flag("--max-faults").map(|k| k.parse().expect("--max-faults takes a count"));
@@ -53,7 +54,9 @@ fn main() {
                 }
                 Err(f) => Some((s, f.error)),
             },
-            None => fl_sim::run_storage(s, lying).err().map(|e| (s, e)),
+            None => fl_sim::run_storage(s, lying, faults.kills)
+                .err()
+                .map(|e| (s, e)),
         })
         .collect();
     for (_, f) in &failed {

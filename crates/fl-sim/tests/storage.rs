@@ -5,21 +5,21 @@ use rand::SeedableRng;
 
 #[test]
 fn same_seed_same_trace() {
-    assert_eq!(run_storage(7, false), run_storage(7, false));
-    assert_ne!(run_storage(7, false), run_storage(8, false));
+    assert_eq!(run_storage(7, false, false), run_storage(7, false, false));
+    assert_ne!(run_storage(7, false, false), run_storage(8, false, false));
 }
 
 #[test]
 fn crashes_never_lose_acknowledged_writes() {
     for seed in 0..100 {
-        run_storage(seed, false).unwrap();
+        run_storage(seed, false, false).unwrap();
     }
 }
 
 /// The checker has teeth: with fsync lying, some seed must lose an acknowledged write.
 #[test]
 fn lying_fsync_is_caught() {
-    assert!((0..50).any(|seed| run_storage(seed, true).is_err()));
+    assert!((0..50).any(|seed| run_storage(seed, true, false).is_err()));
 }
 
 #[test]
@@ -411,4 +411,19 @@ fn an_unsynced_truncate_can_come_undone() {
     let unsynced: std::collections::BTreeSet<_> = (0..50).map(|_| after(false)).collect();
     assert_eq!(Vec::from_iter(unsynced), [b"".to_vec(), b"old".to_vec()]);
     assert!((0..50).all(|_| after(true).is_empty()));
+}
+
+/// Killing the process loses nothing by itself, but makes nothing durable.
+#[test]
+fn a_kill_keeps_unsynced_bytes_until_power_is_lost() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(4);
+    let lost = (0..50).filter(|_| {
+        let mut disk = SimDisk::default();
+        disk.append("f", b"unsynced").unwrap();
+        disk.kill();
+        assert_eq!(disk.read("f").unwrap(), b"unsynced");
+        disk.crash(&mut rng);
+        disk.read("f").unwrap() != b"unsynced"
+    });
+    assert!(lost.count() > 0);
 }

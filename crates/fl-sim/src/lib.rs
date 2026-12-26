@@ -57,6 +57,13 @@ impl SimDisk {
         self.die_after = None;
     }
 
+    /// The process dies but the machine stays up. The OS still has every byte
+    /// written, so a restart reads all of it, synced or not. What wasn't
+    /// synced still isn't: a later `crash` can take it.
+    pub fn kill(&mut self) {
+        self.die_after = None;
+    }
+
     /// Bit rot (D7): flips one bit in the synced bytes of a random file, at
     /// rest, as a bad sector would. Returns where, or `None` if nothing is
     /// synced yet.
@@ -181,8 +188,10 @@ const FLUSH_BYTES: usize = 256;
 /// `k` at least the number of batches acknowledged as synced: nothing
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
 ///
+/// With `kills`, half the crashes kill only the process (`SimDisk::kill`).
+///
 /// Returns a hash of the run's event trace, or a description of the violation.
-pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
+pub fn run_storage(seed: u64, lying_fsync: bool, kills: bool) -> Result<u64, String> {
     let mut env = SimEnv::new(seed);
     env.disk.lying_fsync = lying_fsync;
     let fail = |step: usize, what: String| format!("seed {seed} step {step}: {what}");
@@ -232,7 +241,11 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             }
         };
         if crashed {
-            env.crash();
+            if kills && env.rng.random_bool(0.5) {
+                env.disk.kill();
+            } else {
+                env.crash();
+            }
             db = Db::open_with_flush_bytes(&mut env.disk, FLUSH_BYTES)
                 .map_err(|e| fail(step, format!("recovery failed: {e}")))?;
             let got = db
