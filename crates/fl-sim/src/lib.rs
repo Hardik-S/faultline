@@ -204,8 +204,8 @@ const FLUSH_BYTES: usize = 256;
 /// acknowledged is lost, no batch is half applied, nothing is reordered.
 ///
 /// Half the crashes are power losses, and half kill only the process
-/// (`SimDisk::kill`). Between crashes, lookups must agree with the batches
-/// written so far.
+/// (`SimDisk::kill`). Between crashes, lookups and scans must agree with the
+/// batches written so far.
 ///
 /// In a fifth of the runs one bit rots at rest. From then on the engine may
 /// refuse with `InvalidData`, which ends the run, but every answer it does
@@ -311,6 +311,18 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
         if got.as_ref() != model.get(&key) {
             let want = model.get(&key);
             return Err(fail(step, format!("{key:?} is {got:?}, not {want:?}")));
+        }
+        // A short scan from the same key.
+        let got: io::Result<Vec<_>> = db
+            .scan(&env.disk, &key)
+            .and_then(|entries| entries.take(3).collect());
+        let got = match got {
+            Err(e) if detected(&e) => return Ok(trace.finish()),
+            r => r.map_err(|e| fail(step, format!("scan failed: {e}")))?,
+        };
+        let want = model.range(key.clone()..).take(3);
+        if !want.eq(got.iter().map(|(k, v)| (k, v))) {
+            return Err(fail(step, format!("scan from {key:?} gave {got:?}")));
         }
     }
     Ok(trace.finish())
