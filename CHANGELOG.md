@@ -30,6 +30,8 @@
 - A node that was killed and restarted syncs the log records it reads back
   before relying on them (#44, BUGS.md #3). The campaigns now kill
   processes as well as cutting the power.
+- An open SSTable keeps only its index and filter in memory, and a lookup
+  reads one block (#46). The storage campaign checks lookups and rots bits.
 
 ## 0.1.0 (2026-12-22)
 
