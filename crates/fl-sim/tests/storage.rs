@@ -146,8 +146,9 @@ fn write_flushes_past_threshold() {
 #[test]
 fn power_loss_at_every_step_of_a_flush() {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
-    let mut died_at_least_once = false;
-    for k in 0..10 {
+    let mut died = 0;
+    // One more than a flush's 10 calls, so the last round completes.
+    for k in 0..=10 {
         let mut disk = SimDisk::default();
         let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
         db.write(&mut disk, &[put("a", "1"), put("b", "1")], false)
@@ -157,7 +158,7 @@ fn power_loss_at_every_step_of_a_flush() {
             .unwrap();
         disk.die_after = Some(k);
         let flushed = db.flush(&mut disk).is_ok();
-        died_at_least_once |= !flushed;
+        died += usize::from(!flushed);
         disk.crash(&mut rng);
         let db = Db::open(&mut disk).unwrap();
         let all: Vec<_> = db.contents(&disk).unwrap().into_iter().collect();
@@ -173,14 +174,13 @@ fn power_loss_at_every_step_of_a_flush() {
             assert_eq!(db.table_count(), 2);
         }
     }
-    assert!(died_at_least_once);
+    assert_eq!(died, 10);
 }
 
 fn table_keys(disk: &SimDisk, n: u64) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-    fl_storage::sstable::Table::open(disk, &format!("sst-{n}"))
-        .unwrap()
-        .entries(disk)
-        .unwrap()
+    let t = fl_storage::sstable::Table::open(disk, &format!("sst-{n}")).unwrap();
+    let mut c = t.cursor(b"");
+    std::iter::from_fn(|| c.next(disk).unwrap()).collect()
 }
 
 /// A tombstone must survive a compaction that leaves an older table out, or the
@@ -456,4 +456,46 @@ fn a_ranged_read_returns_all_of_the_range_or_fails() {
     assert_eq!(disk.read_at("f", 4, 2).unwrap(), b"o!");
     assert!(eof(disk.read_at("f", 4, 3)), "past the end");
     assert!(eof(disk.read_at("f", u64::MAX, 1)), "offset overflows");
+}
+
+/// A scan sees the memtable over the tables, skips deleted keys, starts at
+/// the first key at or after `start`, and reads only as far as it is taken.
+#[test]
+fn a_scan_merges_the_memtable_and_tables() {
+    let mut disk = SimDisk::default();
+    let mut db = Db::open_with_flush_bytes(&mut disk, usize::MAX).unwrap();
+    let old: Vec<Op> = (0..5000).map(|i| put(&format!("k{i:04}"), "old")).collect();
+    db.write(&mut disk, &old, false).unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(
+        &mut disk,
+        &[put("k0002", "new"), Op::Delete("k0003".into())],
+        false,
+    )
+    .unwrap();
+    db.flush(&mut disk).unwrap();
+    db.write(
+        &mut disk,
+        &[put("k0003x", "mem"), Op::Delete("k0005".into())],
+        false,
+    )
+    .unwrap();
+
+    let before = disk.bytes_read.get();
+    let got: Vec<_> = db
+        .scan(&disk, b"k0001x")
+        .unwrap()
+        .take(4)
+        .map(|r| r.unwrap())
+        .collect();
+    let want = [
+        ("k0002", "new"),
+        ("k0003x", "mem"),
+        ("k0004", "old"),
+        ("k0006", "old"),
+    ];
+    assert_eq!(got, want.map(|(k, v)| (k.into(), v.into())));
+    let read = disk.bytes_read.get() - before;
+    assert!(read < 5000, "read {read} bytes for 4 keys");
+    assert!(db.scan(&disk, b"k9").unwrap().next().is_none());
 }

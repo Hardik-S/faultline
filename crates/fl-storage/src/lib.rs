@@ -3,15 +3,17 @@
 
 pub mod bloom;
 pub mod manifest;
+pub mod merge;
 pub mod sstable;
 pub mod wal;
 
 use fl_env::Disk;
 use manifest::Manifest;
+use merge::{Merge, Source};
 use sstable::{Table, Value};
 use std::collections::BTreeMap;
 use std::io;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use wal::Wal;
 
 /// D4: the memtable is flushed once it holds this many bytes of keys and values.
@@ -136,22 +138,20 @@ impl Db {
                 "compaction needs at least two live tables",
             ));
         }
-        // Oldest first, so a newer table's entry overwrites an older one's.
-        // ponytail: merges in memory; stream a k-way merge once tables outgrow RAM.
-        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
-        for t in &self.tables[range.clone()] {
-            merged.extend(t.entries(disk)?);
-        }
         let keep_tombstones = range.start > 0;
         let n = self.manifest.next_number();
         let file = table_file(n);
         // A compaction that crashed before its MANIFEST edit may have left part of this file.
         disk.truncate(&file, 0)?;
-        let entries = merged
-            .iter()
-            .filter(|(_, v)| keep_tombstones || v.is_some())
-            .map(|(k, v)| (k.as_slice(), v.as_deref()));
-        sstable::write(disk, &file, entries)?;
+        let newest_first = self.tables[range.clone()].iter().rev();
+        let mut merge = Merge::new(disk, newest_first.map(|t| Source::Table(t.cursor(b""))))?;
+        let mut out = sstable::Writer::new(&file, sstable::BLOCK_SIZE);
+        while let Some((key, value)) = merge.next(disk)? {
+            if keep_tombstones || value.is_some() {
+                out.add(disk, &key, value.as_deref())?;
+            }
+        }
+        out.finish(disk)?;
         let table = Table::open(disk, &file)?;
         let inputs = self.manifest.tables()[range.clone()].to_vec();
         self.manifest.replace(disk, n, &inputs)?;
@@ -191,17 +191,29 @@ impl Db {
         Ok(None)
     }
 
-    /// Every live key, for checkers. Reads every table in full.
+    /// Every live key at or after `start`, in order, with its value. Reads
+    /// blocks as it goes, so stopping early costs nothing more. An error ends
+    /// the scan.
+    pub fn scan<'a>(
+        &'a self,
+        disk: &'a dyn Disk,
+        start: &[u8],
+    ) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>, Vec<u8>)>> + use<'a>> {
+        let from_start = (Bound::Included(start), Bound::Unbounded);
+        let mem = Source::Memtable(self.mem.range::<[u8], _>(from_start));
+        let tables = self.tables.iter().rev();
+        let tables = tables.map(|t| Source::Table(t.cursor(start)));
+        let mut merge = Merge::new(disk, std::iter::once(mem).chain(tables))?;
+        let entries = std::iter::from_fn(move || merge.next(disk).transpose());
+        Ok(entries.filter_map(|entry| match entry {
+            Ok((key, value)) => Some(Ok((key, value?))), // `None` is deleted
+            Err(e) => Some(Err(e)),
+        }))
+    }
+
+    /// Every live key, for checkers.
     pub fn contents(&self, disk: &dyn Disk) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
-        let mut merged: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
-        for t in &self.tables {
-            merged.extend(t.entries(disk)?);
-        }
-        merged.extend(self.mem.iter().map(|(k, v)| (k.clone(), v.clone())));
-        Ok(merged
-            .into_iter()
-            .filter_map(|(k, v)| Some((k, v?)))
-            .collect())
+        self.scan(disk, b"")?.collect()
     }
 
     /// Number of live tables.

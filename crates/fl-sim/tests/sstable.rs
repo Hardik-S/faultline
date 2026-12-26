@@ -166,3 +166,18 @@ fn a_lookup_reads_one_block() {
     assert_eq!(t.get(&disk, b"z").unwrap(), None);
     assert_eq!(disk.bytes_read.get(), before);
 }
+
+/// Blocks reach the disk as they fill, so the writer never holds the table.
+#[test]
+fn the_writer_appends_each_full_block() {
+    let mut disk = SimDisk::default();
+    let mut w = sstable::Writer::new("t", 64);
+    for i in 0..1000u32 {
+        w.add(&mut disk, &i.to_be_bytes(), Some(&[7; 20])).unwrap();
+        let given = u64::from(i + 1) * 33; // two lengths, a tag, 4 + 20 bytes
+        assert!(given - disk.size("t").unwrap() < 64);
+    }
+    assert!(Table::open(&disk, "t").is_err(), "no footer yet");
+    w.finish(&mut disk).unwrap();
+    assert!(Table::open(&disk, "t").is_ok());
+}

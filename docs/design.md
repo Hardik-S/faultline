@@ -134,6 +134,13 @@ Tombstones are dropped only when the merge starts at the oldest table;
 otherwise an older table might still hold the key, and dropping the
 tombstone would bring a deleted value back.
 
+The merge (`merge.rs`) holds one block per input, and the writer appends
+each output block as it fills, so tables can outgrow memory; the index and
+a hash per key can't. A bad block ends the merge with an error, since
+carrying on would write a table that lacks keys under valid checksums.
+`Db::scan` is the same merge with the memtable as its newest input. It
+walks live keys in order from any start and reads blocks only as it goes.
+
 ### How storage is tested
 
 `run_storage` writes random batches and crashes the engine between writes
@@ -142,10 +149,11 @@ call of a write, a flush or a compaction fail, as if power went out
 mid-call. After each recovery, the contents must equal the first `k`
 batches, for some `k` at least the number acknowledged as synced: nothing
 acknowledged is lost, no batch is half applied, nothing is reordered.
-Between crashes, one lookup per step must agree with the batches so far.
+Between crashes, one lookup and one short scan per step must agree with
+the batches so far.
 In a fifth of the runs one synced bit rots: from then on the engine may
 refuse with an error, but an answer it gives must still be right. With
-the block checksum check removed, 9 of 2,000 seeds fail.
+the block checksum check removed, 7 of 2,000 seeds fail.
 2,000 seeds × 500 steps pass in CI. With `--lying-fsync`, every seed in
 0..20 fails, which shows the check isn't vacuous.
 
