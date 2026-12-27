@@ -144,7 +144,9 @@ fn messages_round_trip_and_reject_garbage() {
             term: 9,
             last_log_index: 4,
             last_log_term: 2,
+            handed_over: true,
         },
+        Msg::TimeoutNow { term: 9 },
         Msg::Vote {
             term: 9,
             granted: true,
@@ -256,6 +258,7 @@ fn votes_only_for_an_up_to_date_log() {
             term: 5,
             last_log_index,
             last_log_term,
+            handed_over: false,
         };
         node.step(&mut env, 1, &ask.encode()).unwrap();
         let (to, reply) = env.outbox.pop().unwrap();
