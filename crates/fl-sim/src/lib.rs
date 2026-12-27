@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
+use std::ops::Range;
 
 #[derive(Default)]
 struct File {
@@ -20,6 +21,9 @@ struct File {
     /// What a truncate cut into since the last sync: the synced bytes as they
     /// were, which are still on the disk until the truncate is synced too.
     before_cut: Option<Vec<u8>>,
+    /// Bytes a failed sync gave up on. They read back fine from the OS's
+    /// cache, but no later sync writes them: power loss leaves zeros.
+    holes: Vec<Range<usize>>,
 }
 
 /// In-memory disk with crash semantics. BTreeMap, not HashMap: iteration order must not depend on the process.
@@ -32,6 +36,15 @@ pub struct SimDisk {
     /// truncates. Every later one fails, as if power went out mid-call,
     /// until `crash` brings the node back.
     pub die_after: Option<u32>,
+    /// Fault: the append, sync or truncate after this many more fails, and
+    /// only that one. The node lives and gets the error. A failed append may
+    /// have written part of its bytes. A failed sync behaves as on Linux
+    /// (Rebello et al., *Can Applications Recover from fsync Failures?*,
+    /// ATC '20): the OS drops what it couldn't write but still serves it to
+    /// reads, and the next sync succeeds without it.
+    pub fail_after: Option<u32>,
+    /// Whether `fail_after` has struck since the last `crash` or `kill`.
+    pub failed: bool,
     /// Bytes returned by reads so far, for tests on what a lookup costs.
     pub bytes_read: Cell<u64>,
 }
@@ -48,16 +61,21 @@ impl SimDisk {
             {
                 f.synced = old.len();
                 f.data = old;
+                f.holes.clear();
             }
             let keep = rng.random_range(f.synced..=f.data.len());
             f.data.truncate(keep);
+            for hole in f.holes.drain(..) {
+                let end = hole.end.min(keep);
+                f.data[hole.start.min(end)..end].fill(0);
+            }
             if keep > f.synced && rng.random_bool(0.5) {
                 let i = rng.random_range(f.synced..keep);
                 f.data[i] ^= 1 << rng.random_range(0..8);
             }
             f.synced = keep;
         }
-        self.die_after = None;
+        self.kill();
     }
 
     /// The process dies but the machine stays up. The OS still has every byte
@@ -65,6 +83,8 @@ impl SimDisk {
     /// synced still isn't: a later `crash` can take it.
     pub fn kill(&mut self) {
         self.die_after = None;
+        self.fail_after = None;
+        self.failed = false;
     }
 
     /// Bit rot (D7): flips one bit in the synced bytes of a random file, at
@@ -89,32 +109,45 @@ impl SimDisk {
         self.die_after == Some(0)
     }
 
-    fn tick(&mut self) -> io::Result<()> {
+    /// Counts one append, sync or truncate. Returns whether it must fail.
+    fn tick(&mut self) -> io::Result<bool> {
+        let fails = self.fail_after == Some(0);
+        self.fail_after = self.fail_after.and_then(|n| n.checked_sub(1));
+        self.failed |= fails;
         match &mut self.die_after {
             Some(0) => Err(io::Error::other("simulated power loss")),
             Some(n) => {
                 *n -= 1;
-                Ok(())
+                Ok(fails)
             }
-            None => Ok(()),
+            None => Ok(fails),
         }
     }
 }
 
+fn disk_error() -> io::Error {
+    io::Error::other("simulated disk error")
+}
+
 impl Disk for SimDisk {
     fn append(&mut self, file: &str, data: &[u8]) -> io::Result<()> {
-        self.tick()?;
+        let fails = self.tick()?;
+        let written = if fails { &data[..data.len() / 2] } else { data };
         self.files
             .entry(file.into())
             .or_default()
             .data
-            .extend_from_slice(data);
-        Ok(())
+            .extend_from_slice(written);
+        if fails { Err(disk_error()) } else { Ok(()) }
     }
 
     fn sync(&mut self, file: &str) -> io::Result<()> {
-        self.tick()?;
+        let fails = self.tick()?;
         let f = self.files.entry(file.into()).or_default();
+        if fails {
+            f.holes.push(f.synced..f.data.len());
+            return Err(disk_error());
+        }
         if !self.lying_fsync {
             f.synced = f.data.len();
             f.before_cut = None;
@@ -143,13 +176,24 @@ impl Disk for SimDisk {
     }
 
     fn truncate(&mut self, file: &str, len: u64) -> io::Result<()> {
-        self.tick()?;
+        if self.tick()? {
+            return Err(disk_error());
+        }
         let f = self.files.entry(file.into()).or_default();
         if (len as usize) < f.synced && f.before_cut.is_none() {
-            f.before_cut = Some(f.data[..f.synced].to_vec());
+            let mut old = f.data[..f.synced].to_vec();
+            for hole in &f.holes {
+                let end = hole.end.min(old.len());
+                old[hole.start.min(end)..end].fill(0);
+            }
+            f.before_cut = Some(old);
         }
         f.data.truncate(len as usize);
         f.synced = f.synced.min(f.data.len());
+        for hole in &mut f.holes {
+            hole.end = hole.end.min(f.data.len());
+        }
+        f.holes.retain(|hole| !hole.is_empty());
         Ok(())
     }
 }

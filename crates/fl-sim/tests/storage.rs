@@ -499,3 +499,28 @@ fn a_scan_merges_the_memtable_and_tables() {
     assert!(read < 5000, "read {read} bytes for 4 keys");
     assert!(db.scan(&disk, b"k9").unwrap().next().is_none());
 }
+
+/// What a failed sync does: the bytes still read back, the next sync says
+/// they are safe, and a power loss proves it wrong. Cutting them off and
+/// writing them again does make them durable.
+#[test]
+fn a_failed_sync_loses_bytes_that_still_read_back() {
+    for rewrite in [false, true] {
+        let mut disk = SimDisk::default();
+        disk.append("f", b"old").unwrap();
+        disk.sync("f").unwrap();
+        disk.append("f", b"new").unwrap();
+        disk.fail_after = Some(0);
+        assert!(disk.sync("f").is_err());
+        assert!(disk.failed);
+        assert_eq!(disk.read("f").unwrap(), b"oldnew");
+        if rewrite {
+            disk.truncate("f", 3).unwrap();
+            disk.append("f", b"new").unwrap();
+        }
+        disk.sync("f").unwrap();
+        disk.crash(&mut rand_chacha::ChaCha8Rng::seed_from_u64(0));
+        let left: &[u8] = if rewrite { b"oldnew" } else { b"old\0\0\0" };
+        assert_eq!(disk.read("f").unwrap(), left);
+    }
+}
