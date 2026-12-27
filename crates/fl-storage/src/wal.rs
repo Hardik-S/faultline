@@ -48,36 +48,55 @@ impl Wal {
     /// could ack an entry, or stand by a vote, that a power loss then takes.
     /// So `open` syncs them. An empty file is synced as well, or a truncate
     /// that emptied it could still be undone.
+    ///
+    /// Syncing alone isn't enough if the last process stopped because a sync
+    /// failed. The OS may have given up on those bytes and marked them clean:
+    /// they read back fine, and the next sync skips them and reports success.
+    /// So `open` first cuts off everything after the last marker's claim and
+    /// writes it again. That needs a promise from the user of a `Wal`: once
+    /// `append` or `sync` fails, drop it. A marker written after a failed
+    /// sync would claim bytes that were lost.
+    ///
+    /// ponytail: that rewrites the last marker on every open, and if power
+    /// goes out before it is back, rot in the last synced batch would pass
+    /// for a torn tail until the next sync. Closing that takes a second copy
+    /// of the tail.
     pub fn open(disk: &mut dyn Disk, file: &str) -> io::Result<(Wal, Vec<Vec<u8>>)> {
         let buf = disk.read(file)?;
         let mut records = Vec::new();
         let mut pos = 0;
         let mut marked = true;
+        // What the last marker vouches for.
+        let mut synced = 0;
         while let Some((frame, size)) = decode(&buf[pos..]) {
             pos += size;
             marked = matches!(frame, Frame::Synced(_));
-            if let Frame::Record(payload) = frame {
-                records.push(payload.to_vec());
+            match frame {
+                Frame::Record(payload) => records.push(payload.to_vec()),
+                Frame::Synced(len) => synced = (len as usize).min(pos),
             }
         }
         if pos < buf.len() {
             // A random bit flip matches a CRC32C by chance about once in
             // 2^32 tries, so a marker found by scanning every offset is real.
-            let synced = (pos + 1..buf.len())
+            let claimed = (pos + 1..buf.len())
                 .filter_map(|q| match decode(&buf[q..]) {
                     Some((Frame::Synced(len), _)) => Some(len),
                     _ => None,
                 })
                 .max();
-            if let Some(synced) = synced.filter(|&s| s > pos as u64) {
+            if let Some(claimed) = claimed.filter(|&c| c > pos as u64) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "{file}: corrupt frame at byte {pos}, inside the {synced} synced bytes"
+                        "{file}: corrupt frame at byte {pos}, inside the {claimed} synced bytes"
                     ),
                 ));
             }
-            disk.truncate(file, pos as u64)?;
+        }
+        if synced < buf.len() {
+            disk.truncate(file, synced as u64)?;
+            disk.append(file, &buf[synced..pos])?;
         }
         let mut wal = Wal {
             file: file.into(),

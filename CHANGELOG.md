@@ -34,6 +34,11 @@
   reads one block (#46). The storage campaign checks lookups and rots bits.
 - Compaction merges its inputs a block at a time instead of in memory, and
   `Db::scan` walks live keys in order from any start (#48).
+- A `Db` takes no more writes once a disk call has failed (#50, BUGS.md
+  #4). It could acknowledge a write that was already lost.
+- After a failed fsync, a restarted node writes the unsynced end of its log
+  again instead of trusting the OS's cache (#51, BUGS.md #5). Both campaigns
+  now fail disk calls.
 
 ## 0.1.0 (2026-12-22)
 

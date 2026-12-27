@@ -109,6 +109,12 @@ impl SimDisk {
         self.die_after == Some(0)
     }
 
+    /// Whether a disk call has failed that the node can't carry on after:
+    /// power went out, or `fail_after` struck.
+    pub fn stops_node(&self) -> bool {
+        self.is_dead() || self.failed
+    }
+
     /// Counts one append, sync or truncate. Returns whether it must fail.
     fn tick(&mut self) -> io::Result<bool> {
         let fails = self.fail_after == Some(0);
@@ -297,7 +303,12 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
                 // A synced write is 4 disk calls, the flush it triggers 10,
                 // and each compaction after that 12, so this reaches past
                 // the end of a second compaction.
-                env.disk.die_after = Some(env.rng.random_range(0..40));
+                let calls = Some(env.rng.random_range(0..40));
+                if env.rng.random_bool(0.5) {
+                    env.disk.die_after = calls;
+                } else {
+                    env.disk.fail_after = calls;
+                }
             }
             let result = db.write(&mut env.disk, &batch, sync);
             ("write", env.now, &batch, sync, result.is_ok()).hash(&mut trace);
@@ -308,12 +319,25 @@ pub fn run_storage(seed: u64, lying_fsync: bool) -> Result<u64, String> {
             match result {
                 Ok(()) => {
                     env.disk.die_after = None;
+                    env.disk.fail_after = None;
                     if sync {
                         durable = log.len();
                     }
                     false
                 }
                 Err(_) if env.disk.is_dead() => true,
+                // The process is still up, so it may well try again before it
+                // is restarted. If it is told that worked, it must have.
+                Err(_) if env.disk.failed => {
+                    let batch = vec![Op::Put(b"again".to_vec(), step.to_le_bytes().to_vec())];
+                    let result = db.write(&mut env.disk, &batch, true);
+                    fl_storage::apply(&mut model, batch.iter().cloned());
+                    log.push(batch);
+                    if result.is_ok() {
+                        durable = log.len();
+                    }
+                    true
+                }
                 Err(e) if detected(&e) => return Ok(trace.finish()),
                 Err(e) => return Err(fail(step, e.to_string())),
             }

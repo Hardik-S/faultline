@@ -410,6 +410,7 @@ fn run(
             net.faults.duplicate = 0.0;
             for s in &mut slots {
                 s.disk.die_after = None;
+                s.disk.fail_after = None;
             }
             settled = clients.iter().filter(|c| c.waiting.is_some()).count() as u64;
             ("heal", now).hash(&mut trace);
@@ -625,7 +626,8 @@ fn run(
         match result {
             // Power went out inside this call. What it had sent by then is
             // on the network all the same.
-            Err(_) if slots[id as usize].disk.is_dead() => {
+            // Or a disk call failed, and the node stopped, as it must.
+            Err(_) if slots[id as usize].disk.stops_node() => {
                 slots[id as usize].go_down(now, &mut rng);
                 ("power", now, id).hash(&mut trace);
             }
@@ -752,7 +754,7 @@ fn run(
                     slot.replica.kv.snapshot()
                 };
                 match node.take_snapshot(&mut env, applied, data) {
-                    Err(_) if slot.disk.is_dead() => {
+                    Err(_) if slot.disk.stops_node() => {
                         slot.go_down(now, &mut rng);
                         ("power", now, id).hash(&mut trace);
                         continue;
@@ -793,10 +795,17 @@ fn run(
                 // operations, with some of the call's work done and some of
                 // its messages sent. A snapshot takes 14, an append 3.
                 let calls = rng.random_range(0..16);
-                victim.disk.die_after = Some(calls);
-                ("arm", now, v, calls).hash(&mut trace);
+                let fails = rng.random_bool(0.5);
+                let what = if fails {
+                    victim.disk.fail_after = Some(calls);
+                    "have a disk call fail"
+                } else {
+                    victim.disk.die_after = Some(calls);
+                    "go down"
+                };
+                ("arm", now, v, calls, fails).hash(&mut trace);
                 log.push(format!(
-                    "t={}ms node {v} will go down after {calls} more disk calls",
+                    "t={}ms node {v} will {what} after {calls} more disk calls",
                     now / MS
                 ));
             } else if victim.node.is_some() {

@@ -51,7 +51,10 @@ are volatile until `sync`. On a crash, `SimDisk` keeps the synced bytes
 plus a random prefix of the unsynced ones, and half the time flips a bit
 in that kept tail (a torn write). A truncate that wasn't synced may come
 undone. If only the process is killed, everything written is still there,
-but what wasn't synced can go in a later power loss. Every crash-safety argument below is
+but what wasn't synced can go in a later power loss. A call can also
+fail while the process lives: a failed append leaves part of its bytes,
+and what a failed sync was writing still reads back but never reaches the
+disk, not even by a later sync that succeeds. Every crash-safety argument below is
 made against that contract. That is why log compaction and snapshot
 switching use a commit-point record instead of the usual write-then-rename.
 
@@ -88,7 +91,9 @@ marker after it claiming more bytes than the bad frame's offset is rot,
 and `open` fails with `InvalidData`. Otherwise it is a torn tail and is
 truncated. Whatever `open` returns, it first syncs: a killed process may
 have left records it never synced, and a caller would take them for
-durable (BUGS.md #3). A marker is written only after its sync returned, so it never
+durable (BUGS.md #3). It also writes everything past the last marker's
+claim again, because after a failed fsync the OS serves those bytes but
+no longer means to write them (BUGS.md #5, D13). A marker is written only after its sync returned, so it never
 claims bytes that weren't durable. This costs a second fsync per sync,
 which shows up in the benchmarks ([bench.md](bench.md)); D12 says why
 one can't do it.
@@ -146,14 +151,16 @@ walks live keys in order from any start and reads blocks only as it goes.
 `run_storage` writes random batches and crashes the engine between writes
 *and in the middle of them*: `SimDisk::die_after` makes the k-th disk
 call of a write, a flush or a compaction fail, as if power went out
-mid-call. After each recovery, the contents must equal the first `k`
+mid-call. `SimDisk::fail_after` makes just the k-th call fail, and the
+engine is then asked for one more write: if it says that worked, it must
+have. After each recovery, the contents must equal the first `k`
 batches, for some `k` at least the number acknowledged as synced: nothing
 acknowledged is lost, no batch is half applied, nothing is reordered.
 Between crashes, one lookup and one short scan per step must agree with
 the batches so far.
 In a fifth of the runs one synced bit rots: from then on the engine may
 refuse with an error, but an answer it gives must still be right. With
-the block checksum check removed, 7 of 2,000 seeds fail.
+the block checksum check removed, 7 of 2,000 seeds fail (at 100687f).
 2,000 seeds × 500 steps pass in CI. With `--lying-fsync`, every seed in
 0..20 fails, which shows the check isn't vacuous.
 
@@ -227,7 +234,7 @@ committed. Over TCP, the gets that arrive in one turn of the node loop
 share a round, since one round proves the same thing for all of them.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 196 of 300 seeds then fail linearizability.
+replica, and 181 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -246,7 +253,7 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 215 of 300 seeds at 3 nodes.
+  `--snapshot-without-sessions` fails on 230 of 300 seeds at 3 nodes.
 - **Durability:** the latest snapshot is the last intact record of a
   WAL-framed file, so a crash mid-save keeps the old one. Each save first
   switches to a second file (`fl_raft::latest`): it copies the current
@@ -348,7 +355,8 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   synced (plus torn tails). The other half kill the process, and the OS
   keeps the rest for now. Half of them strike between two calls into the node. The other half strike
   inside one, at any of the node's next 16 disk calls, and what it had
-  sent by then stays sent.
+  sent by then stays sent. In half of those the call returns an error
+  instead of the power going out, and the node stops.
 - **Bit rot:** on a fifth of the first kind, if no disk has rotted yet
   this run,
   one bit of the victim's synced data flips. The node must refuse to
@@ -448,10 +456,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 288 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 196 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 227 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 215 / 300 |
+| `--lying-fsync` | forgotten votes and log entries | 293 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 181 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 241 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 230 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
@@ -463,6 +471,7 @@ disk call of a vote and of an append in turn, and checks that whatever
 was sent is still true after the restart. It catches the bug every time.
 
 Planted faults are not bugs, so they aren't in BUGS.md. BUGS.md lists
-only what was really wrong: a checker bug (#1), and two durability bugs,
-bit rot truncated as a torn tail (#2) and records trusted after a restart
-though they were never synced (#3).
+only what was really wrong: a checker bug (#1), and four durability bugs:
+bit rot truncated as a torn tail (#2), records trusted after a restart
+though they were never synced (#3) or their sync had failed (#5), and a
+`Db` that kept writing after a disk call failed (#4).

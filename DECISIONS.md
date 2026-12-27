@@ -125,3 +125,8 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 - **One fsync for both can't tell them apart.** If power fails during it, the disk may keep the marker and tear a record before it. That batch was never acknowledged, but it looks exactly like an acknowledged one that rotted. Refusing to open would lose a healthy node; cutting it off would lose real writes when it was rot.
 - **A synced length in a header block costs the same.** It may only be written once the data is durable, so it needs its own fsync too.
 - **Rejected: put each marker in the next batch.** That takes one fsync, but rot in the last batch would pass for a torn tail, and the last batch can hold the only entry that makes a commit.
+
+## D13. A failed disk call ends the process's use of its files (extends D4, D5)
+- **Nothing retries a failed fsync.** On Linux it can drop the bytes it was writing, mark them clean, and let the next fsync succeed without them (Rebello et al., *Can Applications Recover from fsync Failures?*, ATC '20). So a `Db`, a `Wal` or a Raft node that got an error is dropped and reopened.
+- **Reopening writes the unvouched tail again.** What the last marker doesn't cover reads back fine from the OS's cache, but may not be on the disk and may never get there. Syncing it isn't enough, so `Wal::open` cuts it off and appends it again (BUGS.md #5).
+- **The cost:** each open rewrites at least the last marker. If power fails before the new one is synced, the last batch has no marker until the next sync, so rot in it during that time would pass for a torn tail (D12). That takes two faults in one short window. Closing it needs a second copy of the tail.
