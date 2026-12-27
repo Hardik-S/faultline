@@ -3,9 +3,12 @@
 //! temp directory), then runs N closed-loop clients for T seconds. Each
 //! does a get with probability PCT%, otherwise a 100-byte put, on one of K
 //! keys, and the run reports throughput and latency percentiles (D9).
+//!
+//! `fl-bench --stops N`: how long writes stall when the leader is stopped,
+//! N times without warning and N times after it handed over.
 
 use fl_kv::Op;
-use fl_server::client::Client;
+use fl_server::client::{self, Client};
 use fl_server::server::{self, Config, Handle};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -28,6 +31,19 @@ fn main() {
         flag("--keys", 1000),
     );
     let dir = std::env::temp_dir().join(format!("fl-bench-{}", std::process::id()));
+    let stops = flag("--stops", 0);
+    if stops > 0 {
+        let (mut cold, mut handed) = (Vec::new(), Vec::new());
+        // Taking turns, so a slow spell of the disk hits both.
+        for _ in 0..stops {
+            cold.push(longest_put(&dir, false));
+            handed.push(longest_put(&dir, true));
+        }
+        println!("longest put of one client while the leader stops:");
+        report("no warning", &mut cold);
+        report("handed over", &mut handed);
+        return;
+    }
     let nodes = start_cluster(&dir);
     let addrs: Vec<SocketAddr> = nodes.iter().map(Handle::addr).collect();
 
@@ -82,6 +98,36 @@ fn main() {
         n.stop().expect("node failed");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The longest any put of one closed-loop client takes in a run where the
+/// leader is stopped, after handing over or not.
+fn longest_put(dir: &std::path::Path, hand_over: bool) -> Duration {
+    let mut nodes = start_cluster(dir);
+    let mut c = Client::new(nodes.iter().map(Handle::addr).collect());
+    c.put(b"warmup", b"").expect("a leader");
+    let end = Instant::now() + Duration::from_millis(1500);
+    let writer = thread::spawn(move || {
+        let mut longest = Duration::ZERO;
+        while Instant::now() < end {
+            let t = Instant::now();
+            c.put(b"key", &[b'v'; 100]).expect("request timed out");
+            longest = longest.max(t.elapsed());
+        }
+        longest
+    });
+    thread::sleep(Duration::from_millis(300));
+    let l = nodes.iter().position(Handle::is_leader).expect("a leader");
+    if hand_over {
+        client::hand_over(nodes[l].addr()).expect("no node took over");
+    }
+    nodes.swap_remove(l).stop().expect("node failed");
+    let longest = writer.join().expect("client thread panicked");
+    for n in nodes {
+        n.stop().expect("node failed");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    longest
 }
 
 fn start_cluster(dir: &std::path::Path) -> Vec<Handle> {
