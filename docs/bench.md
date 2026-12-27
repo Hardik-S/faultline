@@ -43,6 +43,25 @@ Sending entries before syncing them (#24) was measured the same way, on
 another day, with one client and 50% reads: a put's p50 went from 3.7 ms
 at 0.1.0 to 2.4 ms.
 
+## Stopping the leader (at 3cd4c53)
+
+```
+cargo run --release -p fl-server --bin fl-bench -- --stops 15
+```
+
+One client writes in a closed loop while the leader is stopped, and the
+run records the longest any put took. Fifteen runs each way, taking turns:
+
+| | median | worst |
+|---|---|---|
+| Stopped without warning | 514 ms | 1,053 ms |
+| After `--hand-over` (#54) | 20 ms | 42 ms |
+
+Without warning, the followers first wait out an election timeout of 300
+to 600 ms. A stopped process closes its connections, so the client notices
+at once. A machine that loses power wouldn't, and the client's 500 ms
+timeout would come on top.
+
 ## What bounds it
 
 - **A put** waits for two fsyncs, one WAL sync: the records, then a sync
