@@ -171,6 +171,16 @@ impl Client {
     }
 }
 
+/// Asks a node that is about to be stopped to make sure another one leads.
+/// After an error it may still lead, and stopping it costs an election.
+pub fn hand_over(addr: SocketAddr) -> io::Result<()> {
+    let mut c = connect(addr, Duration::from_secs(2), 3)?;
+    match frame::read(&mut c)?.as_deref() {
+        Some([OK]) => Ok(()),
+        _ => Err(io::Error::other("no other node took over")),
+    }
+}
+
 /// Connects and says what kind of caller this is (see `server`). Reads on
 /// the connection give up after `timeout`.
 pub(crate) fn connect(addr: SocketAddr, timeout: Duration, hello: u8) -> io::Result<TcpStream> {

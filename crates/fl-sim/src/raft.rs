@@ -829,6 +829,31 @@ fn run(
             }
         }
 
+        // Ask a leader to hand over now and then, once, with clients still
+        // writing to it. What it sends can be lost or late like the rest.
+        if !healed && rng.random_bool(0.01) && room(log) {
+            let v = rng.random_range(0..n);
+            let slot = &mut slots[v as usize];
+            if let Some(node) = slot.node.as_mut()
+                && node.role() == Role::Leader
+                && now >= slot.paused_until
+            {
+                let mut env = NodeEnv {
+                    now: slot.clock.local(now),
+                    rng: &mut rng,
+                    disk: &mut slot.disk,
+                    outbox: Vec::new(),
+                };
+                node.hand_over(&mut env);
+                for (to, payload) in env.outbox {
+                    let from = v;
+                    net.send(&mut rng, now, Message { from, to, payload });
+                }
+                ("hand over", now, v).hash(&mut trace);
+                log.push(format!("t={}ms node {v} hands over", now / MS));
+            }
+        }
+
         // Pause a random node now and then, as a long GC would. Its clock
         // keeps running, so on resume its timers see the time jump.
         if !healed && rng.random_bool(0.005) && room(log) {

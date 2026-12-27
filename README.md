@@ -44,4 +44,10 @@ P=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 ./target/release/fl-server --id 2 --peers $P --dir data/2 &
 ```
 
+Before stopping a node on purpose, have it hand leadership over, so writes don't wait for an election:
+
+```
+./target/release/fl-server --hand-over 127.0.0.1:7001
+```
+
 A failing seed prints as `seed 18 step 26: ...`, and rerunning that seed replays the same run exactly. In the Raft campaign the first three failing seeds are also shrunk to the fewest faults that still fail, and printed with those faults and the flag that replays them (`--max-faults K`).

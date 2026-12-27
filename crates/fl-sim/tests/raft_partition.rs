@@ -35,6 +35,7 @@ fn follower_in_lease_ignores_vote_requests() {
         term: term + 5,
         last_log_index: 100,
         last_log_term: term + 4,
+        handed_over: false,
     };
     c.envs[f].now += MS;
     c.nodes[f]

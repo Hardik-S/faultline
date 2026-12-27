@@ -3,7 +3,12 @@
 //! `--peers` lists in id order (N's own included), keeping its files in
 //! DIR. Runs until killed; a restart with the same DIR resumes from what
 //! the node synced.
+//!
+//! `fl-server --hand-over HOST:PORT`: before stopping the node at that
+//! address, makes sure another one leads, so writes don't wait for an
+//! election. Exits with 1 if none took over.
 
+use fl_server::client;
 use fl_server::server::{self, Config};
 use std::net::{SocketAddr, TcpListener};
 
@@ -22,6 +27,12 @@ fn run() -> Result<(), String> {
             .and_then(|i| args.get(i + 1))
             .ok_or(format!("missing {name}"))
     };
+    if let Ok(node) = flag("--hand-over") {
+        let node = node
+            .parse()
+            .map_err(|e| format!("--hand-over {node}: {e}"))?;
+        return client::hand_over(node).map_err(|e| e.to_string());
+    }
     let id: u32 = flag("--id")?.parse().map_err(|e| format!("--id: {e}"))?;
     let addrs: Vec<SocketAddr> = flag("--peers")?
         .split(',')

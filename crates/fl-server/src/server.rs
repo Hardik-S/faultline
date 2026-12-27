@@ -6,7 +6,8 @@
 //! peer that is down is dropped, which Raft already tolerates.
 //!
 //! The first frame on a connection says who is calling: `0 | id: u32 LE`
-//! for a peer, `1` for a client, `2` for a tail. A client then sends `fl_kv::Request`s,
+//! for a peer, `1` for a client, `2` for a tail, `3` for an operator who is
+//! about to stop this node. A client then sends `fl_kv::Request`s,
 //! one at a time, and gets back one frame per request:
 //! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
 //!   session is open (`id: u64 LE`);
@@ -22,6 +23,10 @@
 //! yet, or that those entries are compacted away. Any node answers, except
 //! one that hears from no leader: cut off, it would go on reporting that
 //! nothing changed. That one says `1`, as above.
+//!
+//! To the operator the node says `0` once it knows that another node leads,
+//! after handing over to one if it led itself, and `5` if that took too
+//! long. Writes that arrive meanwhile wait for the outcome.
 //!
 //! Writes are answered once applied; gets go through ReadIndex (D5). A
 //! write that loses its leader midway gets no answer, and the client
@@ -44,6 +49,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MS: Nanos = 1_000_000;
+const ELECTION_TIMEOUT: Nanos = 300 * MS;
 
 pub struct Config {
     pub id: NodeId,
@@ -62,6 +68,8 @@ enum Event {
     Request(u64, Vec<u8>),
     /// A tail asks what was committed after an index.
     Tail(u64, u64),
+    /// An operator wants another node to lead.
+    HandOver(u64),
     Gone(u64),
 }
 
@@ -70,6 +78,7 @@ pub const NOT_LEADER: u8 = 1;
 pub const MALFORMED: u8 = 2;
 pub const EXPIRED: u8 = 3;
 pub const TOO_BIG: u8 = 4;
+pub const NOT_HANDED_OVER: u8 = 5;
 
 /// The biggest client request a node takes. Each becomes one log entry, and
 /// an entry has to fit in one frame, with room to spare, to be replicated.
@@ -186,6 +195,14 @@ fn read_loop(conn: u64, mut stream: TcpStream, tx: &Sender<Event>) -> io::Result
                 }
             }
         }
+        [3] => {
+            stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+            if tx.send(Event::Client(conn, stream.try_clone()?)).is_ok()
+                && tx.send(Event::HandOver(conn)).is_ok()
+            {
+                frame::read(&mut stream)?; // keep the answer's stream open
+            }
+        }
         _ => {} // not a hello we know: hang up
     }
     Ok(())
@@ -239,7 +256,7 @@ fn node_loop(
         peers: (0..n).filter(|&p| p != cfg.id).collect(),
         // Loopback TCP plus fsync per append: an order of magnitude slower
         // than the simulator's network, so the timeouts are longer.
-        election_timeout: 300 * MS,
+        election_timeout: ELECTION_TIMEOUT,
         heartbeat: 50 * MS,
         max_batch: 64,
         max_bytes: MAX_REQUEST,
@@ -255,6 +272,11 @@ fn node_loop(
     let mut reads: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
     // Confirmed reads `(id, index)` waiting for the replica to reach `index`.
     let mut ready: Vec<(u64, u64)> = Vec::new();
+    // What to propose next: `(Request::id, connection, request)`.
+    let mut batch: Vec<((u64, u64), u64, Vec<u8>)> = Vec::new();
+    // Operators waiting for another node to lead, and until when.
+    let mut hand_over: Vec<u64> = Vec::new();
+    let mut hand_over_by = 0;
 
     while !stop.load(Ordering::Relaxed) {
         let wait = node.deadline().saturating_sub(env.now()).min(10 * MS);
@@ -265,8 +287,6 @@ fn node_loop(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        // What to propose this turn: `(Request::id, connection, request)`.
-        let mut batch: Vec<((u64, u64), u64, Vec<u8>)> = Vec::new();
         // The gets that arrived this turn: `(connection, key)`.
         let mut gets: Vec<(u64, Vec<u8>)> = Vec::new();
         for ev in first.into_iter().chain(rx.try_iter().take(1024)) {
@@ -292,6 +312,13 @@ fn node_loop(
                         not_leader(&node)
                     };
                     answer_client(&mut clients, conn, &answer);
+                }
+                Event::HandOver(conn) => {
+                    if hand_over.is_empty() {
+                        // Longer than this and dying would have been quicker.
+                        hand_over_by = env.now() + ELECTION_TIMEOUT;
+                    }
+                    hand_over.push(conn);
                 }
                 Event::Request(conn, req) if req.len() > MAX_REQUEST => {
                     answer_client(&mut clients, conn, &[TOO_BIG]);
@@ -320,10 +347,14 @@ fn node_loop(
                 }
             }
         }
-        if !batch.is_empty() {
+        // While handing over, a new entry would be one more to catch up on,
+        // so writes wait: to be sent on to the next leader, or proposed
+        // here after all.
+        let handing_over = !hand_over.is_empty() && node.role() == Role::Leader;
+        if !batch.is_empty() && !handing_over {
             let data = batch.iter().map(|(_, _, req)| req.clone()).collect();
             let leading = node.propose_batch(&mut env, data)?.is_some();
-            for (key, conn, _) in batch {
+            for (key, conn, _) in batch.drain(..) {
                 if leading {
                     writes.insert(key, conn);
                 } else {
@@ -332,6 +363,16 @@ fn node_loop(
             }
         }
         node.tick(&mut env)?;
+        if !hand_over.is_empty() {
+            node.hand_over(&mut env); // again each turn: messages get lost
+            let done = node.leader().is_some_and(|l| l != cfg.id);
+            if done || env.now() >= hand_over_by {
+                let answer = if done { OK } else { NOT_HANDED_OVER };
+                for conn in hand_over.drain(..) {
+                    answer_client(&mut clients, conn, &[answer]);
+                }
+            }
+        }
         for a in replica.apply(&node)? {
             let Some(conn) = writes.remove(&a.request.id()) else {
                 continue; // proposed elsewhere, or a retry already answered
@@ -442,6 +483,37 @@ mod tests {
         for node in nodes {
             node.stop().unwrap();
         }
+    }
+
+    /// Asked to, the leader hands over: by the time it answers, another node
+    /// leads, sooner than an election timeout would allow, and the writes
+    /// sent meanwhile all succeed. With no one to take over, it says so.
+    #[test]
+    fn a_leader_hands_over_when_asked() {
+        let mut nodes = cluster("hand-over", 3);
+        let old = wait_for_one_leader(&nodes);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let writer = thread::spawn({
+            let mut c = crate::client::Client::new(addrs.clone());
+            move || {
+                for i in 0..100u32 {
+                    c.put(b"k", &i.to_le_bytes()).unwrap();
+                }
+                c.get(b"k").unwrap()
+            }
+        });
+        thread::sleep(Duration::from_millis(50));
+        crate::client::hand_over(addrs[old]).unwrap();
+        assert_ne!(wait_for_one_leader(&nodes), old);
+        assert_eq!(writer.join().unwrap(), Some(99u32.to_le_bytes().to_vec()));
+
+        let l = wait_for_one_leader(&nodes);
+        let alone = nodes.swap_remove(l);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+        assert!(crate::client::hand_over(alone.addr).is_err());
+        alone.stop().unwrap();
     }
 
     /// Sends one get to node `i` as a client would, and returns its answer.

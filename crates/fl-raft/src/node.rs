@@ -1,6 +1,6 @@
 //! Leader election and log replication (Raft paper, Figure 2, §5.2–§5.4),
 //! with PreVote, CheckQuorum and the leader lease on votes (Ongaro's thesis
-//! §6.2, §9.6), and ReadIndex reads (§6.4).
+//! §6.2, §9.6), ReadIndex reads (§6.4), and leadership transfer (§3.10).
 //!
 //! The driver calls `tick` when `deadline()` has passed and `step` for each
 //! message that arrives. The node sends through `Env::send`, and syncs its
@@ -59,6 +59,9 @@ pub enum Msg {
         term: u64,
         last_log_index: u64,
         last_log_term: u64,
+        /// The leader asked for this election (see `TimeoutNow`), so its
+        /// lease on votes doesn't count.
+        handed_over: bool,
     },
     Vote {
         term: u64,
@@ -106,6 +109,10 @@ pub enum Msg {
         index: u64,
         /// The `round` of the Append this answers.
         round: u64,
+    },
+    /// The leader wants the receiver to take over: campaign at once.
+    TimeoutNow {
+        term: u64,
     },
 }
 
@@ -367,11 +374,36 @@ impl Node {
     /// so they ignore vote requests until then by their own clocks: with
     /// clocks that agree and nodes that never forget, no other leader can
     /// exist yet. Drift breaks the first, a restart (which forgets when it
-    /// last heard from a leader) the second.
+    /// last heard from a leader) the second. `hand_over` breaks it by design.
     pub fn lease_read(&self, env: &mut dyn Env) -> Option<u64> {
         let own_term = self.log.term_at(self.commit) == Some(self.term());
         (self.role == Role::Leader && own_term && env.now() < self.lease_until)
             .then_some(self.commit)
+    }
+
+    /// Leadership transfer (thesis §3.10): asks the follower with the most
+    /// of our log to campaign now, if it has all of it, or else sends it
+    /// what it lacks. Does nothing on a node that doesn't lead.
+    ///
+    /// Stop proposing first, or the follower may never catch up, and call
+    /// this again until `role()` says another node took over: messages get
+    /// lost. It may never happen, so give up after a while and go on as
+    /// before. This node keeps leading until it hears from the next term.
+    pub fn hand_over(&mut self, env: &mut dyn Env) {
+        if self.role != Role::Leader {
+            return;
+        }
+        let best = self.progress.iter().max_by_key(|(_, p)| p.matched);
+        let Some((&to, p)) = best else {
+            return; // a one-node cluster
+        };
+        // Short of our last entry, it might lose the election to a node
+        // that has it, or win and cut the entry off.
+        if p.matched == self.log.last_index() {
+            send(env, to, &Msg::TimeoutNow { term: self.term() });
+        } else {
+            self.send_append(env, to);
+        }
     }
 
     /// Call once `env.now() >= deadline()`.
@@ -421,12 +453,17 @@ impl Node {
         self.campaign_if_prevoted(env)
     }
 
-    /// With pre-votes from a majority: start a real election in a new term,
-    /// voting for ourselves durably before asking.
+    /// With pre-votes from a majority: start a real election.
     fn campaign_if_prevoted(&mut self, env: &mut dyn Env) -> io::Result<()> {
         if self.role != Role::PreCandidate || !self.has_majority() {
             return Ok(());
         }
+        self.campaign(env, false)
+    }
+
+    /// Starts an election in a new term, voting for ourselves durably before
+    /// asking anyone else.
+    fn campaign(&mut self, env: &mut dyn Env, handed_over: bool) -> io::Result<()> {
         let term = self.term() + 1;
         self.stable.set(
             env.disk(),
@@ -444,6 +481,7 @@ impl Node {
                 term,
                 last_log_index: self.log.last_index(),
                 last_log_term: self.log.last_term(),
+                handed_over,
             },
         );
         self.become_leader_if_won(env)
@@ -456,8 +494,17 @@ impl Node {
         // request is from a node that can't hear it, and it must not take our
         // term (that would depose the leader). With CheckQuorum, a leader
         // that lost its majority steps down within the same timeout, so the
-        // lease never outlives a leader that really is gone.
-        if matches!(msg, Msg::RequestVote { .. } | Msg::PreVote { .. })
+        // lease never outlives a leader that really is gone. An election
+        // the leader asked for is the exception: deposing it is the point.
+        let needs_no_leader = matches!(
+            msg,
+            Msg::PreVote { .. }
+                | Msg::RequestVote {
+                    handed_over: false,
+                    ..
+                }
+        );
+        if needs_no_leader
             && self
                 .leader_seen_at
                 .is_some_and(|t| env.now() < t + self.cfg.election_timeout)
@@ -513,6 +560,7 @@ impl Node {
                 term: t,
                 last_log_index,
                 last_log_term,
+                handed_over: _,
             } => {
                 let voted_for = self.stable.state().voted_for;
                 // §5.4.1: only a candidate whose log is at least as up to date
@@ -710,6 +758,16 @@ impl Node {
                     self.send_append(env, from);
                 }
             }
+            Msg::TimeoutNow { term: t } => {
+                // No PreVote: it asks whether the leader is gone, and here
+                // the leader itself wants to be. Late, duplicated or from
+                // an old term, this costs an election, never safety: the
+                // voters still check our log.
+                if self.role == Role::Follower && t == term {
+                    self.leader = None;
+                    self.campaign(env, true)?;
+                }
+            }
         }
         Ok(())
     }
@@ -904,7 +962,8 @@ impl Msg {
             | Msg::Append { term, .. }
             | Msg::InstallSnapshot { term, .. }
             | Msg::SnapshotAck { term, .. }
-            | Msg::AppendAck { term, .. } => term,
+            | Msg::AppendAck { term, .. }
+            | Msg::TimeoutNow { term } => term,
         }
     }
 
@@ -915,7 +974,12 @@ impl Msg {
                 term,
                 last_log_index,
                 last_log_term,
-            } => (0, vec![*term, *last_log_index, *last_log_term], &[]),
+                handed_over,
+            } => {
+                let handed_over = u64::from(*handed_over);
+                let fields = vec![*term, *last_log_index, *last_log_term, handed_over];
+                (0, fields, &[])
+            }
             Msg::Vote { term, granted } => (1, vec![*term, u64::from(*granted)], &[]),
             Msg::Append {
                 term,
@@ -961,6 +1025,7 @@ impl Msg {
                 offset,
                 round,
             } => (7, vec![*term, *index, *offset, *round], &[]),
+            Msg::TimeoutNow { term } => (8, vec![*term], &[]),
         };
         let mut out = vec![tag];
         for f in fields {
@@ -983,6 +1048,7 @@ impl Msg {
                 term: r.word()?,
                 last_log_index: r.word()?,
                 last_log_term: r.word()?,
+                handed_over: r.bool()?,
             },
             1 => Msg::Vote {
                 term: r.word()?,
@@ -1044,6 +1110,7 @@ impl Msg {
                 offset: r.word()?,
                 round: r.word()?,
             },
+            8 => Msg::TimeoutNow { term: r.word()? },
             _ => return None,
         };
         r.0.is_empty().then_some(msg)

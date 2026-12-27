@@ -28,6 +28,7 @@ fn a_vote_that_left_survives_power_loss() {
         term: 1,
         last_log_index: 0,
         last_log_term: 0,
+        handed_over: false,
     };
     let mut left = 0;
     for calls in 0..12 {

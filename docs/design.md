@@ -189,6 +189,18 @@ half: a leader that hasn't heard from a majority within an election
 timeout steps down, so the lease never outlives a leader that is really
 gone.
 
+**Handing over** (thesis §3.10). A leader about to be stopped on purpose
+shouldn't cost an election timeout. `Node::hand_over` picks the follower
+that has the most of the log and, once it has all of it, sends
+`TimeoutNow`. That follower campaigns at once, without PreVote, and its
+vote requests are marked, so the voters' lease on the old leader doesn't
+count. The log check on votes still does, so a late or duplicated
+`TimeoutNow` can cost an election but never a committed entry. The Raft
+campaign hands over at random, and with that check skipped for marked
+requests, 14 of 1,000 seeds fail at 3 nodes. Over TCP the node holds new
+writes until the handover ends. A put then takes 20 ms at worst in the
+median run instead of 514 ms ([bench.md](bench.md)).
+
 **Committing.** A leader commits the highest index a majority holds,
 *only if that entry is from its own term* (§5.4.2). Entries from earlier
 terms commit indirectly, through the no-op each new leader appends. The
@@ -240,7 +252,7 @@ replica, and 181 of 300 seeds then fail linearizability.
 can exist for one election timeout after a majority last acked. D5
 rejects them because that depends on bounded clock drift, and the
 simulator runs every node at 0.8x to 1.25x real speed. `Node::lease_read`
-exists only to show the problem. With the leader's clock at quarter
+exists only to show the problem. A handover breaks the lease too, on any clock. With the leader's clock at quarter
 speed, a scripted test gets a stale read, and the same test passes with
 clocks in step. In the random campaign lease reads failed 0 of 2,000
 seeds: the window is real but narrow. That is the honest argument for

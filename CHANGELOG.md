@@ -39,6 +39,10 @@
 - After a failed fsync, a restarted node writes the unsynced end of its log
   again instead of trusting the OS's cache (#51, BUGS.md #5). Both campaigns
   now fail disk calls.
+- A leader can hand over before it is stopped (#54), and
+  `fl-server --hand-over` asks it to. The longest put while the leader
+  stops went from 514 ms to 20 ms (median of 15 runs). `RequestVote` has a
+  new field, so all nodes of a cluster must run the same version.
 
 ## 0.1.0 (2026-12-22)
 
