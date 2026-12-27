@@ -499,3 +499,52 @@ fn a_scan_merges_the_memtable_and_tables() {
     assert!(read < 5000, "read {read} bytes for 4 keys");
     assert!(db.scan(&disk, b"k9").unwrap().next().is_none());
 }
+
+/// What a failed sync does: the bytes still read back, the next sync says
+/// they are safe, and a power loss proves it wrong. Cutting them off and
+/// writing them again does make them durable.
+#[test]
+fn a_failed_sync_loses_bytes_that_still_read_back() {
+    for rewrite in [false, true] {
+        let mut disk = SimDisk::default();
+        disk.append("f", b"old").unwrap();
+        disk.sync("f").unwrap();
+        disk.append("f", b"new").unwrap();
+        disk.fail_after = Some(0);
+        assert!(disk.sync("f").is_err());
+        assert!(disk.failed);
+        assert_eq!(disk.read("f").unwrap(), b"oldnew");
+        if rewrite {
+            disk.truncate("f", 3).unwrap();
+            disk.append("f", b"new").unwrap();
+        }
+        disk.sync("f").unwrap();
+        disk.crash(&mut rand_chacha::ChaCha8Rng::seed_from_u64(0));
+        let left: &[u8] = if rewrite { b"oldnew" } else { b"old\0\0\0" };
+        assert_eq!(disk.read("f").unwrap(), left);
+    }
+}
+
+/// Each disk call of a write that flushes fails in turn, and the process
+/// carries on. Whatever the next write is told is true: here, that it was
+/// refused, because the files are in no known state.
+#[test]
+fn a_db_takes_no_writes_after_one_failed() {
+    let mut failed = 0;
+    // One more than the write's 4 calls and its flush's 10.
+    for k in 0..=14 {
+        let mut disk = SimDisk::default();
+        let mut db = Db::open_with_flush_bytes(&mut disk, 4).unwrap();
+        db.write(&mut disk, &[put("a", "1")], true).unwrap();
+        disk.fail_after = Some(k);
+        if db.write(&mut disk, &[put("b", "2")], true).is_ok() {
+            continue;
+        }
+        failed += 1;
+        assert!(db.write(&mut disk, &[put("c", "3")], true).is_err());
+        assert!(db.flush(&mut disk).is_err());
+        assert!(db.compact(&mut disk, 0..2).is_err());
+        assert_eq!(db.get(&disk, b"a").unwrap(), Some(b"1".to_vec()));
+    }
+    assert_eq!(failed, 14);
+}

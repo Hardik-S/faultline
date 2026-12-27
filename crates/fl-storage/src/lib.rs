@@ -38,6 +38,8 @@ pub struct Db {
     flush_bytes: usize,
     /// Oldest first, matching `manifest.tables()`.
     tables: Vec<Table>,
+    /// A disk call failed partway through a write, flush or compaction.
+    failed: bool,
 }
 
 fn wal_file(n: u64) -> String {
@@ -69,6 +71,7 @@ impl Db {
             mem_bytes: 0,
             flush_bytes,
             tables,
+            failed: false,
         };
         for record in records {
             let batch = decode_batch(&record).ok_or_else(|| {
@@ -84,14 +87,35 @@ impl Db {
 
     /// Writes the batch as one WAL record, so after a crash it is all there or not
     /// at all. With `sync`, this batch and every earlier one are durable on return.
+    ///
+    /// After an error the batch may or may not be there, and the `Db` takes no
+    /// more writes, flushes or compactions: reopen it. The error leaves the
+    /// files in a state that isn't known. Half a record at the end of the WAL
+    /// would hide every record after it from replay; a sync that worked after
+    /// one that failed wouldn't cover what the first one lost; and a MANIFEST
+    /// record that failed may still name a new WAL, while writes go on to the
+    /// old one.
     pub fn write(&mut self, disk: &mut dyn Disk, batch: &[Op], sync: bool) -> io::Result<()> {
+        self.stop_on_error(|db| db.write_batch(disk, batch, sync))
+    }
+
+    fn stop_on_error(&mut self, f: impl FnOnce(&mut Db) -> io::Result<()>) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("an earlier write failed: reopen the Db"));
+        }
+        let result = f(self);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn write_batch(&mut self, disk: &mut dyn Disk, batch: &[Op], sync: bool) -> io::Result<()> {
         self.wal.append(disk, &encode_batch(batch))?;
         if sync {
             self.wal.sync(disk)?;
         }
         self.apply(batch.iter().cloned());
         if self.mem_bytes >= self.flush_bytes {
-            self.flush(disk)?;
+            self.flush_memtable(disk)?;
             self.compact_tiers(disk)?;
         }
         Ok(())
@@ -104,6 +128,10 @@ impl Db {
     /// is synced. A crash anywhere before that record leaves the old WAL as the
     /// live one, still holding every write in the memtable.
     pub fn flush(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
+        self.stop_on_error(|db| db.flush_memtable(disk))
+    }
+
+    fn flush_memtable(&mut self, disk: &mut dyn Disk) -> io::Result<()> {
         let old_wal = self.manifest.log_number();
         let n = self.manifest.next_number();
         let file = table_file(n);
@@ -138,6 +166,10 @@ impl Db {
                 "compaction needs at least two live tables",
             ));
         }
+        self.stop_on_error(|db| db.merge_tables(disk, range))
+    }
+
+    fn merge_tables(&mut self, disk: &mut dyn Disk, range: Range<usize>) -> io::Result<()> {
         let keep_tombstones = range.start > 0;
         let n = self.manifest.next_number();
         let file = table_file(n);
@@ -173,7 +205,7 @@ impl Db {
             let max = w.iter().map(Table::size).max().unwrap_or(0);
             max <= 2 * min
         }) {
-            self.compact(disk, start..start + TIER)?;
+            self.merge_tables(disk, start..start + TIER)?;
         }
         Ok(())
     }
