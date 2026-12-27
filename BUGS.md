@@ -73,3 +73,49 @@ that the checks have teeth are not listed; only bugs that were really there.
   `an_entry_read_back_after_a_kill_survives_power_loss` and
   `a_vote_read_back_after_a_kill_survives_power_loss` pin down the two cases
   the campaign has to be lucky to hit.
+
+## 4. A Db took more writes after a disk call had failed
+
+- **Replay:** at b454e2d with 7653d0a reverted, `fl-sim --seeds 0..2000`:
+  1,246 seeds fail. Two of them:
+  - seed 0: `step 451: recovery failed: wal-27: corrupt frame at byte 70,
+    inside the 100 synced bytes`;
+  - seed 119: `step 419: recovered state is no prefix of batches
+    396..=396`.
+- **Profile:** the storage campaign, with one append, sync or truncate
+  returning an error while the process carries on. A failed append leaves
+  half its bytes. A failed sync drops what it was writing, but the bytes
+  still read back and the next sync succeeds, as on Linux.
+- **Root cause:** `Db::write` returned the error and kept no note of it, so
+  the next write went on top of files in an unknown state: behind half a
+  record, where replay never gets; after bytes the disk had dropped, with
+  a marker vouching for them; or into the old WAL, when the failed call was
+  the sync of a MANIFEST record that already named a new one. All three
+  lose a write that was acknowledged as synced.
+- **Why it hid:** the simulator's only disk error was power loss, and after
+  that every call fails, so there was no next write.
+- **Fix:** 7653d0a. After any error a `Db` refuses writes, flushes and
+  compactions until it is reopened, as a Raft node already did.
+
+## 5. A node restarted after a failed fsync trusted what it read back
+
+- **Replay:** at b454e2d with 4b3e5cf reverted, `fl-sim --seeds 0..2000`:
+  115 seeds fail. With `--raft 3`, 269 of 2,000, and with `--raft 5`, 658.
+  Two of them:
+  - storage seed 4: `step 410: recovery failed: MANIFEST: corrupt frame at
+    byte 1192, inside the 1216 synced bytes`;
+  - `--raft 3` seed 1: `t=8114ms: node 1: raft-state: corrupt frame at byte
+    354, inside the 502 synced bytes`.
+- **Profile:** as #4, and the same fault in the Raft campaign, where the node
+  stops at the error and restarts.
+- **Root cause:** #3 taught `Wal::open` to sync what it replays. After a
+  failed fsync that does nothing: the OS has marked the pages clean, so it
+  skips them and reports success. The node acks what it read back, and the
+  marker after the next batch vouches for it. The next power loss leaves
+  zeros there. The marker then turns the hole into apparent bit rot, so
+  the node refuses to open rather than lose data silently, but what it
+  had promised is gone either way.
+- **Fix:** 4b3e5cf. `Wal::open` cuts off everything past the last marker's
+  claim and writes it again, so the OS has to write it out.
+  `an_entry_read_back_after_a_failed_sync_survives_power_loss` pins it
+  down. D13 has the cost.
