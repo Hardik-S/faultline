@@ -109,6 +109,12 @@ impl SimDisk {
         self.die_after == Some(0)
     }
 
+    /// Whether a disk call has failed that the node can't carry on after:
+    /// power went out, or `fail_after` struck.
+    pub fn stops_node(&self) -> bool {
+        self.is_dead() || self.failed
+    }
+
     /// Counts one append, sync or truncate. Returns whether it must fail.
     fn tick(&mut self) -> io::Result<bool> {
         let fails = self.fail_after == Some(0);
