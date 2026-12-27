@@ -152,6 +152,26 @@ fn an_entry_read_back_after_a_kill_survives_power_loss() {
     }
 }
 
+/// The same, but the node stopped because the sync failed. The entry reads
+/// back from the OS's cache, though the OS has given up on writing it and
+/// the next sync would skip it.
+#[test]
+fn an_entry_read_back_after_a_failed_sync_survives_power_loss() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(11);
+    // The sync of the entry, and the sync of the marker after it.
+    for calls in [1, 3] {
+        let mut disk = SimDisk::default();
+        let mut log = Log::open(&mut disk).unwrap();
+        disk.fail_after = Some(calls);
+        assert!(log.append(&mut disk, 0, &[e(1, "a")]).is_err());
+        disk.kill();
+        let mut log = Log::open(&mut disk).unwrap();
+        log.append(&mut disk, 0, &[e(1, "a"), e(1, "b")]).unwrap();
+        disk.crash(&mut rng);
+        assert_eq!(Log::open(&mut disk).unwrap().last_index(), 2);
+    }
+}
+
 /// Power fails at each disk call of a compaction in turn, twice over (so
 /// both files take a turn as the new one). Afterwards the log is the old
 /// one or the compacted one, never a mix or a loss, and the compacted one
