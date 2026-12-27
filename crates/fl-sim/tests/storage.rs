@@ -524,3 +524,27 @@ fn a_failed_sync_loses_bytes_that_still_read_back() {
         assert_eq!(disk.read("f").unwrap(), left);
     }
 }
+
+/// Each disk call of a write that flushes fails in turn, and the process
+/// carries on. Whatever the next write is told is true: here, that it was
+/// refused, because the files are in no known state.
+#[test]
+fn a_db_takes_no_writes_after_one_failed() {
+    let mut failed = 0;
+    // One more than the write's 4 calls and its flush's 10.
+    for k in 0..=14 {
+        let mut disk = SimDisk::default();
+        let mut db = Db::open_with_flush_bytes(&mut disk, 4).unwrap();
+        db.write(&mut disk, &[put("a", "1")], true).unwrap();
+        disk.fail_after = Some(k);
+        if db.write(&mut disk, &[put("b", "2")], true).is_ok() {
+            continue;
+        }
+        failed += 1;
+        assert!(db.write(&mut disk, &[put("c", "3")], true).is_err());
+        assert!(db.flush(&mut disk).is_err());
+        assert!(db.compact(&mut disk, 0..2).is_err());
+        assert_eq!(db.get(&disk, b"a").unwrap(), Some(b"1".to_vec()));
+    }
+    assert_eq!(failed, 14);
+}
