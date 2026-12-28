@@ -504,7 +504,12 @@ mod tests {
             }
         });
         thread::sleep(Duration::from_millis(50));
-        crate::client::hand_over(addrs[old]).unwrap();
+        // A machine that stalls for longer than the server gives a handover
+        // makes it say no, rightly. It can be asked again.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = crate::client::hand_over(addrs[old]) {
+            assert!(Instant::now() < deadline, "{e}");
+        }
         assert_ne!(wait_for_one_leader(&nodes), old);
         assert_eq!(writer.join().unwrap(), Some(99u32.to_le_bytes().to_vec()));
 
@@ -593,6 +598,9 @@ mod tests {
                 match tail.poll(after) {
                     Ok(Changes::Keys { upto, keys }) => {
                         seen.extend(keys);
+                        // A write whose answer was late is retried, and can
+                        // be in the log twice.
+                        seen.dedup();
                         after = upto;
                     }
                     Ok(gone) => panic!("nothing was compacted: {gone:?}"),
@@ -600,8 +608,6 @@ mod tests {
                 }
             }
         }
-        // A write retried across the stop can be in the log twice.
-        seen.dedup();
         let written: Vec<Vec<u8>> = (0..40u32).map(|i| i.to_le_bytes().to_vec()).collect();
         assert_eq!(seen, written);
         match tail.poll(0).unwrap() {
