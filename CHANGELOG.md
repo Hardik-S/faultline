@@ -45,6 +45,10 @@
   new field, so all nodes of a cluster must run the same version.
 - Followers hear of a commit at once, not with the next heartbeat up to
   50 ms later (#56).
+- A snapshot also waits until the log is as large as the last snapshot
+  (#58). With 50 MB of state and a snapshot due every 1,000 entries, 359
+  writes per second became 631. A follower that needs a snapshot can no
+  longer be sent a new one forever before it has the last one whole.
 
 ## 0.1.0 (2026-12-22)
 
