@@ -49,6 +49,25 @@ clients and 50% reads, 3,694 ops/s before and 3,710 after, with a p99 of 15.6
 and 15.8 ms (medians of twelve 2 s runs, taking turns, on another day than the
 table).
 
+## Writing with a large state
+
+```
+cargo run --release -p fl-server --bin fl-bench -- --reads 0 --secs 6 --fill 50 --snap-every 1000
+```
+
+Eight clients write 100-byte values into a store that already holds 50 MB.
+A snapshot writes all of that, twice, and the node does nothing else
+meanwhile. Median of five runs, taking turns, with the range in brackets:
+
+| Snapshot due | ops/s |
+|---|---|
+| every 1,000 entries | 359 (288 to 528) |
+| and once the log is as large as the last one (#58) | 631 (454 to 1,151) |
+
+`--snap-every 1000` rather than the default 10,000 puts several snapshots
+into a run this short. The longest put still took 0.4 to 2.6 s in the second
+row: snapshots are fewer now, not shorter.
+
 ## Stopping the leader (at 3cd4c53)
 
 ```

@@ -57,7 +57,8 @@ pub struct Config {
     pub addrs: Vec<SocketAddr>,
     /// Where this node keeps its files.
     pub dir: PathBuf,
-    /// Snapshot the replica every this many applied entries.
+    /// Snapshot the replica after at least this many applied entries (see
+    /// `Node::snapshot_due`).
     pub snap_every: u64,
 }
 
@@ -405,7 +406,7 @@ fn node_loop(
             }
             writes.clear();
         }
-        if applied >= node.snapshot().index + cfg.snap_every {
+        if node.snapshot_due(applied, cfg.snap_every) {
             node.take_snapshot(&mut env, applied, replica.kv.snapshot())?;
         }
         leader.store(node.role() == Role::Leader, Ordering::Relaxed);

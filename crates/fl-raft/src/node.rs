@@ -251,6 +251,17 @@ impl Node {
         self.snapshots.latest()
     }
 
+    /// Whether a node that has applied through `applied` should snapshot: at
+    /// least `every` entries after the last one, and once the log is as large
+    /// as that one. So over time snapshots write about as much as the log
+    /// does, however large the state is. It also gives a transfer time to
+    /// end, as a newer snapshot starts it over: a follower that receives
+    /// faster than clients write has the whole of this one by then.
+    pub fn snapshot_due(&self, applied: u64, every: u64) -> bool {
+        let last = self.snapshots.latest();
+        applied >= last.index + every && self.log.bytes() >= last.data.len()
+    }
+
     /// Saves `data`, the state machine as of `index`, as the latest snapshot
     /// and compacts the log behind it. `index` must be committed (only
     /// committed entries are applied). One at or below the latest snapshot
@@ -909,9 +920,8 @@ impl Node {
         let prev_index = p.next - 1;
         if prev_index < self.log.base() {
             // The follower needs entries we compacted away.
-            // ponytail: a snapshot taken during a transfer restarts it. Keep
-            // the old one until it is sent if transfers ever take longer than
-            // the time between snapshots.
+            // A snapshot taken during a transfer restarts it. `snapshot_due`
+            // keeps them far enough apart for one to end.
             let snap = self.snapshots.latest();
             let offset = match p.snapshot {
                 (index, offset) if index == snap.index => offset as usize,

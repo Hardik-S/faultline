@@ -51,6 +51,25 @@ fn conflict_replaces_the_suffix() {
     assert_eq!(terms(&Log::open(&mut disk).unwrap()), [1, 2]);
 }
 
+/// The log's size follows appends, a cut and a compaction, and is the same
+/// after a restart. An entry's record takes 16 bytes more than its data.
+#[test]
+fn the_log_knows_its_size() {
+    let mut disk = SimDisk::default();
+    let mut log = Log::open(&mut disk).unwrap();
+    assert_eq!(log.bytes(), 0);
+    log.append(&mut disk, 0, &[e(1, "aa"), e(1, "bbb"), e(1, "c")])
+        .unwrap();
+    assert_eq!(log.bytes(), 3 * 16 + 6);
+    log.append(&mut disk, 1, &[e(2, "xxxx"), e(2, "y")])
+        .unwrap();
+    assert_eq!(log.bytes(), 3 * 16 + 7, "bbb and c are cut");
+    assert_eq!(Log::open(&mut disk).unwrap().bytes(), 3 * 16 + 7);
+    log.compact(&mut disk, 2, 2).unwrap();
+    assert_eq!(log.bytes(), 16 + 1, "only y is left");
+    assert_eq!(Log::open(&mut disk).unwrap().bytes(), 16 + 1);
+}
+
 /// A delayed AppendEntries that matches what the log already holds must not
 /// cut off the entries a newer one added after it.
 #[test]
