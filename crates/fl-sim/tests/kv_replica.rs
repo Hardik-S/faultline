@@ -236,6 +236,60 @@ fn a_snapshot_transfer_survives_a_restart_and_a_lost_chunk() {
     assert_eq!(c.nodes[f].snapshot(), c.nodes[l].snapshot());
 }
 
+/// A follower gets a snapshot while clients keep writing, with a snapshot
+/// due after every entry. They write a third of what the link carries, so the
+/// follower receives faster. If the leader snapshotted by count alone,
+/// each chunk would belong to a newer snapshot than the one before, and the
+/// transfer would never end.
+#[test]
+fn a_snapshot_transfer_ends_while_clients_write() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    let mut replica = Replica::default();
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    c.isolate(f as u32);
+    let a = open(&mut c, l);
+    let data = cmd(a, 1, Op::Put("big".into(), vec![b'v'; 400]));
+    c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+    c.run(100);
+    replica.apply(&c.nodes[l]).unwrap();
+    let (index, data) = (replica.applied(), replica.kv.snapshot());
+    c.nodes[l]
+        .take_snapshot(&mut c.envs[l], index, data)
+        .unwrap();
+
+    // From here on the leader's messages are carried by hand, one round trip
+    // per millisecond, or one chunk of 16 bytes. A write is about 50.
+    let mut taken = 0;
+    for ms in 0..2_000 {
+        if ms % 10 == 0 {
+            let data = cmd(a, 2 + ms / 10, Op::Delete("x".into()));
+            c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+        }
+        c.envs[l].now += MS;
+        c.nodes[l].tick(&mut c.envs[l]).unwrap();
+        for (to, m) in std::mem::take(&mut c.envs[l].outbox) {
+            let node = &mut c.nodes[to as usize];
+            node.step(&mut c.envs[to as usize], l as u32, &m).unwrap();
+            for (_, ack) in std::mem::take(&mut c.envs[to as usize].outbox) {
+                c.nodes[l].step(&mut c.envs[l], to, &ack).unwrap();
+            }
+        }
+        replica.apply(&c.nodes[l]).unwrap();
+        if c.nodes[l].snapshot_due(replica.applied(), 1) {
+            taken += 1;
+            let (index, data) = (replica.applied(), replica.kv.snapshot());
+            c.nodes[l]
+                .take_snapshot(&mut c.envs[l], index, data)
+                .unwrap();
+        }
+    }
+    assert!(taken > 1, "it kept taking snapshots: {taken}");
+    let (leader, follower) = (&c.nodes[l], &c.nodes[f]);
+    assert!(follower.log().last_index() + 5 > leader.log().last_index());
+}
+
 /// A batch proposed at once lands in order, in one log write, and every
 /// replica applies it in that order. A follower can't take a batch.
 #[test]
