@@ -43,6 +43,12 @@ Sending entries before syncing them (#24) was measured the same way, on
 another day, with one client and 50% reads: a put's p50 went from 3.7 ms
 at 0.1.0 to 2.4 ms.
 
+Telling followers of a commit at once (#56) sends one more append and ack
+per follower and batch of writes. It costs nothing that shows here: with 32
+clients and 50% reads, 3,694 ops/s before and 3,710 after, with a p99 of 15.6
+and 15.8 ms (medians of twelve 2 s runs, taking turns, on another day than the
+table).
+
 ## Stopping the leader (at 3cd4c53)
 
 ```

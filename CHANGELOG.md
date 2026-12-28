@@ -43,6 +43,8 @@
   `fl-server --hand-over` asks it to. The longest put while the leader
   stops went from 514 ms to 20 ms (median of 15 runs). `RequestVote` has a
   new field, so all nodes of a cluster must run the same version.
+- Followers hear of a commit at once, not with the next heartbeat up to
+  50 ms later (#56).
 
 ## 0.1.0 (2026-12-22)
 
