@@ -12,4 +12,5 @@ rand.workspace = true
 rand_chacha.workspace = true
 
 [dev-dependencies]
+fl-check.workspace = true
 fl-storage.workspace = true
