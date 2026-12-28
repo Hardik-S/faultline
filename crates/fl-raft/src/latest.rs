@@ -1,6 +1,5 @@
 //! A value kept as "the last intact record of an append-only file", which
-//! is how `stable` and `snapshot` store theirs, without the file growing
-//! forever.
+//! is how `stable` stores its own, without the file growing forever.
 //!
 //! Appending is the only crash-safe write this `Disk` offers (no rename,
 //! and an overwrite in place can be torn). So the value lives in one of two
@@ -18,7 +17,7 @@
 //! either holds the value. The longer one is emptied, which finishes the
 //! switch. Writing the new record straight into the fresh file would leave
 //! two files ending in different values, and nothing on disk to say which
-//! one is newer.
+//! one is newer. (`snapshot` has its index for that, and skips the copy.)
 
 use fl_env::Disk;
 use fl_storage::wal::Wal;
@@ -32,8 +31,6 @@ pub struct Latest {
     /// The value: the live file's last record. `None` while it has none.
     last: Option<Vec<u8>>,
     /// Switch files before a write once the live one is at least this big.
-    /// 0: switch before every write, so the files hold at most the value
-    /// before the latest and the latest.
     limit: u64,
 }
 
