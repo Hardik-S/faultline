@@ -741,7 +741,7 @@ fn run(
             }
 
             let applied = slot.replica.applied();
-            if applied >= slot.snap_index + snap_every {
+            if node.snapshot_due(applied, snap_every) {
                 let mut env = NodeEnv {
                     now: slot.clock.local(now),
                     rng: &mut rng,
