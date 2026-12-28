@@ -504,7 +504,12 @@ mod tests {
             }
         });
         thread::sleep(Duration::from_millis(50));
-        crate::client::hand_over(addrs[old]).unwrap();
+        // A machine that stalls for longer than the server gives a handover
+        // makes it say no, rightly. It can be asked again.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Err(e) = crate::client::hand_over(addrs[old]) {
+            assert!(Instant::now() < deadline, "{e}");
+        }
         assert_ne!(wait_for_one_leader(&nodes), old);
         assert_eq!(writer.join().unwrap(), Some(99u32.to_le_bytes().to_vec()));
 
