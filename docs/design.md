@@ -273,13 +273,14 @@ enough to matter.
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
   `--snapshot-without-sessions` fails on 222 of 300 seeds at 3 nodes.
-- **Durability:** the latest snapshot is the last intact record of a
-  WAL-framed file, so a crash mid-save keeps the old one. Each save first
-  switches to a second file (`fl_raft::latest`): it copies the current
-  snapshot there, syncs, and empties the old file, then appends the new
-  one. During a switch both files end with the same record, so a crash
-  anywhere leaves one value, and the disk never holds more than two
-  snapshots. Term and vote use the same store, switching past 4 KiB. The
+- **Durability:** a snapshot is the only record in one of two WAL-framed
+  files. A save writes the new one to the other file, syncs it, and then
+  empties the old file. A crash before the sync leaves the old snapshot,
+  and one after it leaves both, of which the higher index is the newer.
+  Term and vote have no such order (`fl_raft::latest`). They are appended
+  to one file until it passes 4 KiB. Then the current value is copied to
+  the other file first, so that both end with the same record during the
+  switch, and a crash anywhere leaves one value. The
   snapshot is saved *before* the log is compacted behind it. A node that
   opens to find its log starting before its snapshot finishes the
   compaction, and one whose log starts after its snapshot is corrupt.

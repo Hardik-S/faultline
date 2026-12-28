@@ -49,6 +49,8 @@
   (#58). With 50 MB of state and a snapshot due every 1,000 entries, 359
   writes per second became 631. A follower that needs a snapshot can no
   longer be sent a new one forever before it has the last one whole.
+- A save writes the snapshot once, not twice (#60). Saving 50 MB went from
+  about 460 ms to 250 ms.
 
 ## 0.1.0 (2026-12-22)
 
