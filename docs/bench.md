@@ -56,8 +56,8 @@ cargo run --release -p fl-server --bin fl-bench -- --reads 0 --secs 6 --fill 50 
 ```
 
 Eight clients write 100-byte values into a store that already holds 50 MB.
-A snapshot writes all of that, twice, and the node does nothing else
-meanwhile. Median of five runs, taking turns, with the range in brackets:
+A snapshot writes all of that, twice at the time of this table, and the node
+does nothing else meanwhile. Median of five runs, taking turns, with the range in brackets:
 
 | Snapshot due | ops/s |
 |---|---|
@@ -67,6 +67,11 @@ meanwhile. Median of five runs, taking turns, with the range in brackets:
 `--snap-every 1000` rather than the default 10,000 puts several snapshots
 into a run this short. The longest put still took 0.4 to 2.6 s in the second
 row: snapshots are fewer now, not shorter.
+
+Since #60 a save writes the snapshot once. Saving 50 MB took 480 and 439 ms
+before (medians of two runs of ten saves), and 227 and 272 ms after. In the
+benchmark above, that is lost in the noise: with the rule from #58, a run has
+at most a snapshot or two.
 
 ## Stopping the leader (at 3cd4c53)
 

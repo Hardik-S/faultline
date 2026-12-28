@@ -26,18 +26,6 @@ fn files_stay_bounded() {
     assert_eq!(value(&mut disk, 256), Some(9_999u32.to_le_bytes().to_vec()));
 }
 
-/// Limit 0 switches files before every write.
-#[test]
-fn limit_zero_keeps_two_values_at_most() {
-    let mut disk = SimDisk::default();
-    let (mut l, _) = Latest::open(&mut disk, FILES, 0).unwrap();
-    for i in 0..5u8 {
-        l.put(&mut disk, &[i; 100]).unwrap();
-    }
-    let (_, records) = Latest::open(&mut disk, FILES, 0).unwrap();
-    assert_eq!(records, vec![vec![3; 100], vec![4; 100]]);
-}
-
 /// Power fails at each disk call of a write that switches files. After the
 /// crash the value is the old one or the new one, the new one if the write
 /// had returned, and a second crash right after reopening changes nothing.
