@@ -2,16 +2,21 @@
 //! `index`, and the term of the entry there, which the log needs for the
 //! consistency check once the entries up to `index` are gone.
 //!
-//! Stored like `stable`: an append-only file in WAL framing where the last
-//! intact record is the snapshot. A crash while a new one is written leaves
-//! the old one in force, and the WAL reports rot in a synced snapshot
-//! instead of falling back to an older one silently. Each save switches to
-//! the other file first (`latest` with limit 0), so the disk holds the
-//! latest snapshot and at most the one before it, never the whole history.
+//! It is the only record in one of two WAL-framed files, and a save writes
+//! the new one to the other:
+//!
+//! 1. empty the other file (a crash may have left something there) and sync;
+//! 2. write the new snapshot there and sync;
+//! 3. empty the old file and sync.
+//!
+//! A crash before 2 ends leaves at most a torn record there, which the WAL
+//! drops, so the old snapshot stays in force. One between 2 and 3 leaves
+//! both, and the higher index is the newer. The WAL reports rot in a synced
+//! snapshot instead of falling back to an older one silently.
 //! Record: `index: u64 LE | term: u64 LE | data`.
 
-use crate::latest::Latest;
 use fl_env::Disk;
+use fl_storage::wal::Wal;
 use std::io;
 
 pub const FILE: &str = "raft-snapshot";
@@ -27,25 +32,33 @@ pub struct Snapshot {
 }
 
 pub struct Snapshots {
-    file: Latest,
+    /// Which of `FILES` holds `latest`.
+    live: usize,
     latest: Snapshot,
 }
 
 impl Snapshots {
     pub fn open(disk: &mut dyn Disk) -> io::Result<Snapshots> {
-        let (file, records) = Latest::open(disk, FILES, 0)?;
-        let mut latest = Snapshot::default();
-        for r in records {
-            latest = decode(&r)
-                .filter(|s| s.index >= latest.index)
-                .ok_or_else(|| {
+        let mut s = Snapshots {
+            live: 0,
+            latest: Snapshot::default(),
+        };
+        for (i, file) in FILES.iter().enumerate() {
+            // Versions before #60 left up to two in a file, the newer last.
+            let (_, records) = Wal::open(disk, file)?;
+            for r in records {
+                let snap = decode(&r).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "raft-snapshot record passed its checksum but isn't a later snapshot",
+                        format!("{file} record passed its checksum but isn't a snapshot"),
                     )
                 })?;
+                if snap.index >= s.latest.index {
+                    (s.live, s.latest) = (i, snap);
+                }
+            }
         }
-        Ok(Snapshots { file, latest })
+        Ok(s)
     }
 
     pub fn latest(&self) -> &Snapshot {
@@ -67,7 +80,15 @@ impl Snapshots {
         let mut record = snap.index.to_le_bytes().to_vec();
         record.extend_from_slice(&snap.term.to_le_bytes());
         record.extend_from_slice(&snap.data);
-        self.file.put(disk, &record)?;
+        let (old, new) = (FILES[self.live], FILES[1 - self.live]);
+        disk.truncate(new, 0)?;
+        disk.sync(new)?;
+        let (mut wal, _) = Wal::open(disk, new)?;
+        wal.append(disk, &record)?;
+        wal.sync(disk)?;
+        disk.truncate(old, 0)?;
+        disk.sync(old)?;
+        self.live = 1 - self.live;
         self.latest = snap;
         Ok(())
     }

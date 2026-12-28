@@ -1,6 +1,7 @@
 use fl_env::Disk;
 use fl_raft::snapshot::{FILES, Snapshot, Snapshots};
 use fl_sim::SimDisk;
+use fl_storage::wal::Wal;
 use rand::SeedableRng;
 
 fn snap(index: u64, term: u64, data: &str) -> Snapshot {
@@ -30,9 +31,8 @@ fn latest_snapshot_survives_reopen() {
 fn power_loss_during_a_save_keeps_one_whole_snapshot() {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(5);
     let (old, new) = (snap(10, 2, "old state"), snap(25, 3, "new state"));
-    // A save that switches files is 12 disk calls; 14 includes saves that
-    // finish.
-    for calls in 0..14 {
+    // A save is 9 disk calls; 11 includes saves that finish.
+    for calls in 0..11 {
         for _ in 0..20 {
             let mut disk = SimDisk::default();
             let mut s = Snapshots::open(&mut disk).unwrap();
@@ -70,10 +70,32 @@ fn rot_in_the_latest_snapshot_is_an_error() {
     assert!(Snapshots::open(&mut disk).is_err());
 }
 
-/// A node snapshots every few dozen entries for as long as it runs; only
-/// the latest snapshot and the one before it stay on disk.
+/// Power fails after the new snapshot is synced and before the old one is
+/// gone, so both are on disk. The new one wins, whichever file it is in. Nodes
+/// from before #60 may also have left both in one file.
 #[test]
-fn only_the_last_two_snapshots_stay_on_disk() {
+fn of_two_snapshots_the_later_index_wins() {
+    for (first, second) in [(0, 1), (1, 0), (0, 0)] {
+        let mut disk = SimDisk::default();
+        for (file, index) in [(first, 10u64), (second, 25)] {
+            let mut record = index.to_le_bytes().to_vec();
+            record.extend_from_slice(&2u64.to_le_bytes());
+            let (mut wal, _) = Wal::open(&mut disk, FILES[file]).unwrap();
+            wal.append(&mut disk, &record).unwrap();
+            wal.sync(&mut disk).unwrap();
+        }
+        let mut s = Snapshots::open(&mut disk).unwrap();
+        assert_eq!(*s.latest(), snap(25, 2, ""));
+        s.save(&mut disk, snap(30, 2, "next")).unwrap();
+        let s = Snapshots::open(&mut disk).unwrap();
+        assert_eq!(*s.latest(), snap(30, 2, "next"));
+    }
+}
+
+/// A node snapshots for as long as it runs; only the latest snapshot stays
+/// on disk.
+#[test]
+fn only_the_latest_snapshot_stays_on_disk() {
     let mut disk = SimDisk::default();
     let mut s = Snapshots::open(&mut disk).unwrap();
     let data = "x".repeat(1000);
@@ -81,8 +103,8 @@ fn only_the_last_two_snapshots_stay_on_disk() {
         s.save(&mut disk, snap(i * 10, i, &data)).unwrap();
     }
     let bytes: usize = FILES.iter().map(|f| disk.read(f).unwrap().len()).sum();
-    // Two records of 1,016 bytes, each with its 8-byte frame and a sync marker.
-    assert_eq!(bytes, 2 * (1016 + 8 + 16));
+    // A record of 1,016 bytes with its 8-byte frame and a sync marker.
+    assert_eq!(bytes, 1016 + 8 + 16);
     let s = Snapshots::open(&mut disk).unwrap();
     assert_eq!(*s.latest(), snap(1000, 100, &data));
 }
