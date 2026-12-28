@@ -108,7 +108,8 @@ impl Client {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, REQUEST_TOO_BIG));
         }
         let give_up = Instant::now() + self.timeout;
-        let mut tried = 0;
+        let mut tried = Vec::new();
+        let mut remaining = self.addrs.len();
         while Instant::now() < give_up {
             let mut next = (self.leader + 1) % self.addrs.len();
             match self.try_node(self.leader, &req) {
@@ -126,13 +127,21 @@ impl Client {
                 Ok(Answer::NotLeader(leader)) => next = leader.unwrap_or(next),
                 Err(_) => unsure = true, // down or slow
             }
-            // A short pause after as many tries as there are nodes lets an
-            // election finish. Hints can be stale, and point in a circle.
-            self.leader = next;
-            tried += 1;
-            if tried % self.addrs.len() == 0 {
+            // Follow hints only to nodes we haven't tried this round. Stale
+            // hints can point in a circle and hide the actual leader.
+            tried.resize(self.addrs.len(), false);
+            tried[self.leader] = true;
+            remaining -= 1;
+            if remaining == 0 {
+                // Give an election time to finish before another round.
                 thread::sleep(Duration::from_millis(20));
+                tried.fill(false);
+                remaining = self.addrs.len();
             }
+            while tried[next] {
+                next = (next + 1) % self.addrs.len();
+            }
+            self.leader = next;
         }
         Err(io::ErrorKind::TimedOut.into())
     }
@@ -224,6 +233,42 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         drop(c);
         assert_eq!(node.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn stale_hints_in_a_circle_do_not_hide_the_leader() {
+        let nodes: Vec<_> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut c = Client::new(nodes.iter().map(|l| l.local_addr().unwrap()).collect());
+        c.timeout = Duration::from_secs(1);
+        let mut servers = Vec::new();
+        for (i, listener) in nodes.into_iter().enumerate() {
+            // Connect up front so even a node that never hears a request can exit.
+            c.conns[i] = Some(connect(c.addrs[i], c.attempt_timeout, 1).unwrap());
+            let (mut s, _) = listener.accept().unwrap();
+            servers.push(thread::spawn(move || {
+                assert_eq!(frame::read(&mut s).unwrap().unwrap(), [1]);
+                let answer = match i {
+                    0 => [&[NOT_LEADER][..], &1u32.to_le_bytes()].concat(),
+                    1 => [&[NOT_LEADER][..], &0u32.to_le_bytes()].concat(),
+                    _ => [&[OK][..], &Reply::Value(None).encode()].concat(),
+                };
+                let mut requests = Vec::new();
+                while let Some(req) = frame::read(&mut s).unwrap() {
+                    requests.push(req);
+                    frame::write(&mut s, &answer).unwrap();
+                }
+                requests
+            }));
+        }
+        let result = c.get(b"k");
+        drop(c);
+        let requests: Vec<_> = servers.into_iter().map(|s| s.join().unwrap()).collect();
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(requests[0].len(), 1);
+        assert_eq!(requests[1], requests[0]);
+        assert_eq!(requests[2], requests[0]);
     }
 
     /// A node that names the leader saves the client the nodes in between:
