@@ -125,6 +125,8 @@ struct Progress {
     /// The snapshot being sent, by index, and how much of it the follower
     /// has. Not used once `next` is in the log again.
     snapshot: (u64, u64),
+    /// The highest commit index sent to it.
+    told: u64,
 }
 
 /// A snapshot arriving in chunks from the leader of `leader_term`. Kept in
@@ -731,6 +733,7 @@ impl Node {
                 if unsent || !success {
                     self.send_append(env, from);
                 }
+                self.tell_commit(env);
             }
             Msg::SnapshotAck {
                 term: t,
@@ -842,6 +845,7 @@ impl Node {
                     next,
                     matched: 0,
                     snapshot: (0, 0),
+                    told: 0,
                 };
                 (p, progress)
             })
@@ -873,6 +877,23 @@ impl Node {
         // term is safe to count, and it commits everything before it.
         if majority > self.commit && self.log.term_at(majority) == Some(self.term()) {
             self.commit = majority;
+        }
+    }
+
+    /// Sends the commit index to each follower that would otherwise hear of
+    /// it only with the next heartbeat: one that holds the whole log, so
+    /// nothing is on its way to it. The others hear of it with their next
+    /// entries, or here, once they have acked the last ones.
+    fn tell_commit(&mut self, env: &mut dyn Env) {
+        let last = self.log.last_index();
+        let waiting: Vec<NodeId> = self
+            .progress
+            .iter()
+            .filter(|(_, p)| p.matched == last && p.told < self.commit)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in waiting {
+            self.send_append(env, id);
         }
     }
 
@@ -921,6 +942,7 @@ impl Node {
         let entries = unsent[..count].to_vec();
         if let Some(p) = self.progress.get_mut(&to) {
             p.next += entries.len() as u64;
+            p.told = self.commit;
         }
         let msg = Msg::Append {
             term: self.term(),

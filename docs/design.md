@@ -232,6 +232,13 @@ follower behind started a fresh append from a stale `next`: a message
 storm that only showed up under load. Finding it is described in
 [bench.md](bench.md).
 
+**Telling followers of a commit.** The commit index travels on every
+append. A follower that has the whole log is owed no append, so the leader
+sends it an empty one as soon as the commit index moves. Otherwise it would
+wait for the next heartbeat, and so would whoever follows the log there. A
+follower with entries in flight hears of the commit from the next entries,
+or once it has acked the last.
+
 ### Reads: ReadIndex, and why there are no lease reads
 
 A get skips the log (thesis §6.4). The leader records its commit index

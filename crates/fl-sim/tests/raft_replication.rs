@@ -122,6 +122,26 @@ fn old_term_entry_on_a_majority_waits_for_the_noop() {
     assert_eq!(node.commit_index(), 3);
 }
 
+/// The followers hear of a commit as soon as the leader knows of it, not with
+/// the next heartbeat, up to 30 ms later. It costs one more append and ack per
+/// follower.
+#[test]
+fn followers_hear_of_a_commit_at_once() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    for i in 0..30u8 {
+        let before = c.delivered;
+        let index = c.nodes[l].propose(&mut c.envs[l], vec![i]).unwrap();
+        c.run(1);
+        let commits: Vec<u64> = c.nodes.iter().map(|n| n.commit_index()).collect();
+        assert_eq!(commits, [index.unwrap(); 3], "proposal {i}");
+        // 2 followers x (append + ack) for the entry, again for the commit,
+        // and again if a heartbeat falls into this millisecond.
+        assert!(c.delivered - before <= 12, "{}", c.delivered - before);
+    }
+}
+
 /// Twenty proposals in flight at once cost about one append and one ack
 /// per follower each. Before appends were pipelined, every ack that found
 /// the follower still behind triggered a fresh append from its stale
