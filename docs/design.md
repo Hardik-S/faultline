@@ -490,6 +490,18 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
+**The TCP server** drives the same state machines with its own event loop,
+threads and client, which the simulator never runs. So
+`fl-server/tests/tcp_history.rs` runs five clients on three keys against
+three nodes on localhost while the leader stops and restarts from its
+files, every other time with a second node, and gives what the clients saw
+to the same checker. Each client sends its gets to a node of its own
+first, which has to pass them on unless it leads. A run takes about 6 s.
+Of 20 runs, all passed. With gets answered from any node's own state all
+20 failed, and with retries applied again 12 did. The simulator covers far
+more, and a failure here has no seed to replay. A stop also isn't a power
+failure: what was written but not synced survives.
+
 Random crashes don't find everything. A vote sent just before it is
 synced only does harm if power fails in that gap, the node restarts, and
 a second candidate asks in the same term: 0 of 12,000 seeds failed with
