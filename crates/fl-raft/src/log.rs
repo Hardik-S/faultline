@@ -40,6 +40,8 @@ pub struct Log {
     base_term: u64,
     /// `entries[i]` is the entry at index `base + i + 1`.
     entries: Vec<Entry>,
+    /// The size of `entries` as records.
+    bytes: usize,
 }
 
 impl Log {
@@ -70,6 +72,7 @@ impl Log {
             base: 0,
             base_term: 0,
             entries: Vec::new(),
+            bytes: 0,
         })
     }
 
@@ -91,6 +94,7 @@ impl Log {
             base: 0,
             base_term: 0,
             entries: Vec::new(),
+            bytes: 0,
         };
         for (n, r) in records.iter().enumerate() {
             let (index, term, data) = decode(r).ok_or_else(bad)?;
@@ -108,14 +112,30 @@ impl Log {
             if index <= log.base || index > log.last_index() + 1 {
                 return Err(bad());
             }
-            log.entries.truncate((index - log.base - 1) as usize);
-            log.entries.push(Entry { term, data });
+            log.cut((index - log.base - 1) as usize);
+            log.push(Entry { term, data });
         }
         // Each generation has its own file (a headerless one is generation 0).
         if FILES[(log.generation % 2) as usize] != file {
             return Err(bad());
         }
         Ok(Some(log))
+    }
+
+    fn push(&mut self, e: Entry) {
+        self.bytes += size(&e);
+        self.entries.push(e);
+    }
+
+    /// Keeps the first `len` entries.
+    fn cut(&mut self, len: usize) {
+        let gone = self.entries.drain(len..);
+        self.bytes -= gone.map(|e| size(&e)).sum::<usize>();
+    }
+
+    /// How many bytes the entries past the base take up.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// The last compacted index: entries up to it are gone. 0 if none are.
@@ -191,11 +211,11 @@ impl Log {
         if new.is_empty() {
             return Ok(false);
         }
-        self.entries.truncate((index - self.base) as usize);
+        self.cut((index - self.base) as usize);
         for e in new {
             index += 1;
             self.wal.append(disk, &encode(index, e.term, &e.data))?;
-            self.entries.push(e.clone());
+            self.push(e.clone());
         }
         Ok(true)
     }
@@ -237,10 +257,16 @@ impl Log {
             generation,
             base: index,
             base_term: term,
+            bytes: keep.iter().map(size).sum(),
             entries: keep,
         };
         Ok(())
     }
+}
+
+/// The length of an entry's record: see `encode`.
+fn size(e: &Entry) -> usize {
+    16 + e.data.len()
 }
 
 fn encode(index: u64, term: u64, data: &[u8]) -> Vec<u8> {
