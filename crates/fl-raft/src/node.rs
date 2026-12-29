@@ -129,12 +129,13 @@ struct Progress {
     told: u64,
 }
 
-/// A snapshot arriving in chunks from the leader of `leader_term`. Kept in
-/// memory only: a node that restarts midway is sent it from the start.
+/// A snapshot arriving in chunks from the leader of `leader_term`, the first
+/// `held` bytes of it so far. A node that restarts midway is sent it from
+/// the start.
 struct Incoming {
     leader_term: u64,
     index: u64,
-    data: Vec<u8>,
+    held: u64,
 }
 
 pub struct Node {
@@ -142,6 +143,7 @@ pub struct Node {
     stable: Stable,
     log: Log,
     snapshots: Snapshots,
+    /// The snapshot `snapshots` is receiving. `take_snapshot` ends that.
     incoming: Option<Incoming>,
     role: Role,
     /// Highest index known committed. Volatile: a restarted node starts from
@@ -253,13 +255,18 @@ impl Node {
 
     /// Whether a node that has applied through `applied` should snapshot: at
     /// least `every` entries after the last one, once the log is as large as
-    /// that one, and not while it still saves one. So over time snapshots write about as much as the log
+    /// that one, and not while it still saves or receives one. So over time snapshots write about as much as the log
     /// does, however large the state is. It also gives a transfer time to
     /// end, as a newer snapshot starts it over: a follower that receives
     /// faster than clients write has the whole of this one by then.
     pub fn snapshot_due(&self, applied: u64, every: u64) -> bool {
         let last = self.snapshots.latest();
+        // Our own would take the place of the leader's in the file, and the
+        // next chunk would take it back, for ever. A transfer that the leader
+        // has given up doesn't count: a new one leads, or it sent entries.
+        let receiving = |i: &Incoming| i.leader_term == self.term() && i.index > self.commit;
         !self.saving_snapshot()
+            && !self.incoming.as_ref().is_some_and(receiving)
             && applied >= last.index + every
             && self.log.bytes() >= last.data.len()
     }
@@ -285,6 +292,7 @@ impl Node {
             .log
             .term_at(index)
             .expect("base <= snapshot < index <= commit <= last");
+        self.incoming = None;
         self.snapshots
             .begin(env.disk(), Snapshot { index, term, data })
     }
@@ -703,26 +711,18 @@ impl Node {
                 // the log it covers (keeping any matching suffix), and the
                 // state machine loads it (see `snapshot`). A snapshot of our
                 // own still being saved is behind it, and is dropped.
-                if index > self.commit {
-                    let Some(data) = self.receive_chunk(index, offset, done, &data) else {
-                        let held = self.incoming.as_ref().map_or(0, |i| i.data.len());
-                        let ack = Msg::SnapshotAck {
-                            term,
-                            index,
-                            offset: held as u64,
-                            round,
-                        };
-                        send(env, from, &ack);
-                        return Ok(());
-                    };
-                    let snap = Snapshot {
+                if index > self.commit
+                    && let Some(offset) =
+                        self.receive_chunk(env, (index, snap_term), offset, done, &data)?
+                {
+                    let ack = Msg::SnapshotAck {
+                        term,
                         index,
-                        term: snap_term,
-                        data,
+                        offset,
+                        round,
                     };
-                    self.snapshots.save(env.disk(), snap)?;
-                    self.log.compact(env.disk(), index, snap_term)?;
-                    self.commit = index;
+                    send(env, from, &ack);
+                    return Ok(());
                 }
                 // Either way, we now match the leader through `index`.
                 let ack = Msg::AppendAck {
@@ -806,34 +806,42 @@ impl Node {
         Ok(())
     }
 
-    /// Adds a chunk to the snapshot being received, and returns the whole
-    /// of it once that was the last one. A chunk that doesn't start where
-    /// the data so far ends (lost, late or duplicated ones) changes nothing.
+    /// Writes a chunk of the leader's snapshot to disk, and installs the
+    /// snapshot after the last one. Returns how much of it we have, or `None`
+    /// once that is all. A chunk that doesn't start where the data so far
+    /// ends (lost, late or duplicated ones) changes nothing.
     fn receive_chunk(
         &mut self,
-        index: u64,
+        env: &mut dyn Env,
+        (index, snap_term): (u64, u64),
         offset: u64,
         done: bool,
         chunk: &[u8],
-    ) -> Option<Vec<u8>> {
+    ) -> io::Result<Option<u64>> {
         let leader_term = self.term();
         let same = |i: &Incoming| (i.leader_term, i.index) == (leader_term, index);
         if !self.incoming.as_ref().is_some_and(same) {
+            self.snapshots
+                .begin_receiving(env.disk(), index, snap_term)?;
             self.incoming = Some(Incoming {
                 leader_term,
                 index,
-                data: Vec::new(),
+                held: 0,
             });
         }
-        let data = &mut self.incoming.as_mut().expect("set above").data;
-        if data.len() as u64 != offset {
-            return None;
+        let incoming = self.incoming.as_mut().expect("set above");
+        if incoming.held != offset {
+            return Ok(Some(incoming.held));
         }
-        data.extend_from_slice(chunk);
-        if !done {
-            return None;
+        incoming.held += chunk.len() as u64;
+        let held = incoming.held;
+        if !self.snapshots.write_chunk(env.disk(), chunk, done)? {
+            return Ok(Some(held));
         }
-        self.incoming.take().map(|i| i.data)
+        self.incoming = None;
+        self.log.compact(env.disk(), index, snap_term)?;
+        self.commit = index;
+        Ok(None)
     }
 
     /// Any ack in our term, a failed one too, means `from` still takes us as

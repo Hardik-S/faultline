@@ -9,8 +9,10 @@
 //! 2. write the new snapshot there in pieces, each synced;
 //! 3. empty the old file and sync.
 //!
-//! The caller decides when each piece is written (`begin`, `write_piece`), so
-//! a node can do other work between two pieces of a large state. The last
+//! The caller decides when each piece is written, so a node can do other work
+//! between two pieces of a large state. For its own snapshot it calls `begin`
+//! and `write_piece`; for one that arrives in chunks, `begin_receiving` and
+//! `write_chunk`. The last
 //! piece is marked. A crash before it is synced leaves a file without it,
 //! which counts for nothing, so the old snapshot stays in force. A crash
 //! between 2 and 3 leaves both, and the higher index is the newer. The WAL
@@ -47,6 +49,8 @@ struct Saving {
     snap: Snapshot,
     /// How much of `snap.data` is on disk.
     written: usize,
+    /// Whether `snap.data` is still arriving.
+    receiving: bool,
 }
 
 impl Snapshots {
@@ -77,15 +81,9 @@ impl Snapshots {
         &self.latest
     }
 
-    /// Whether a save has begun and isn't finished.
+    /// Whether `write_piece` has more to write.
     pub fn saving(&self) -> bool {
-        self.saving.is_some()
-    }
-
-    /// Makes `snap` durable, then the latest.
-    pub fn save(&mut self, disk: &mut dyn Disk, snap: Snapshot) -> io::Result<()> {
-        self.begin(disk, snap)?;
-        self.write_piece(disk, usize::MAX).map(|_| ())
+        self.saving.as_ref().is_some_and(|s| !s.receiving)
     }
 
     /// Begins to save `snap`, in place of any save under way. `latest` stays
@@ -109,20 +107,56 @@ impl Snapshots {
             wal,
             snap,
             written: 0,
+            receiving: false,
         });
         Ok(())
     }
 
+    /// As `begin`, for a snapshot whose data `write_chunk` brings.
+    pub fn begin_receiving(
+        &mut self,
+        disk: &mut dyn Disk,
+        index: u64,
+        term: u64,
+    ) -> io::Result<()> {
+        let data = Vec::new();
+        self.begin(disk, Snapshot { index, term, data })?;
+        self.saving.as_mut().expect("just begun").receiving = true;
+        Ok(())
+    }
+
     /// Writes up to `max` more bytes of the snapshot being saved, and syncs
-    /// them. Returns whether that made it the latest. Does nothing if no save
-    /// is under way.
+    /// them. Returns whether that made it the latest. Does nothing if there
+    /// is none, or it is still being received.
     pub fn write_piece(&mut self, disk: &mut dyn Disk, max: usize) -> io::Result<bool> {
-        let Some(s) = &mut self.saving else {
-            return Ok(false);
-        };
-        let rest = &s.snap.data[s.written..];
-        let piece = &rest[..rest.len().min(max)];
-        let last = piece.len() == rest.len();
+        match &self.saving {
+            Some(s) if !s.receiving => {
+                let left = s.snap.data.len() - s.written;
+                self.write(disk, left.min(max), left <= max)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Adds `chunk` to the snapshot being received and syncs it. `last` says
+    /// that it is all here now. Returns whether that made it the latest.
+    pub fn write_chunk(
+        &mut self,
+        disk: &mut dyn Disk,
+        chunk: &[u8],
+        last: bool,
+    ) -> io::Result<bool> {
+        let s = self.saving.as_mut().filter(|s| s.receiving);
+        let s = s.expect("begin_receiving comes first");
+        s.snap.data.extend_from_slice(chunk);
+        self.write(disk, chunk.len(), last)
+    }
+
+    /// Writes the next `len` bytes as a piece, and if it is the last one,
+    /// makes the snapshot the latest.
+    fn write(&mut self, disk: &mut dyn Disk, len: usize, last: bool) -> io::Result<bool> {
+        let s = self.saving.as_mut().expect("the callers checked");
+        let piece = &s.snap.data[s.written..][..len];
         let mut record = s.snap.index.to_le_bytes().to_vec();
         record.extend_from_slice(&s.snap.term.to_le_bytes());
         record.push(last.into());
@@ -137,7 +171,7 @@ impl Snapshots {
         disk.truncate(old, 0)?;
         disk.sync(old)?;
         self.live = 1 - self.live;
-        self.latest = self.saving.take().expect("matched above").snap;
+        self.latest = self.saving.take().expect("as above").snap;
         Ok(true)
     }
 }
