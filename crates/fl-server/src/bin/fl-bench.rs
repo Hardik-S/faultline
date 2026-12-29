@@ -8,10 +8,16 @@
 //!
 //! `fl-bench --stops N`: how long writes stall when the leader is stopped,
 //! N times without warning and N times after it handed over.
+//!
+//! `fl-bench --rejoin MB`: a follower is down while MB are written, which
+//! leaves it behind the leader's log. How long it takes to catch up once it is
+//! back, through a snapshot, and how fast the cluster takes one client's puts
+//! and the follower itself answers meanwhile.
 
-use fl_kv::Op;
+use fl_kv::{Changes, Op};
 use fl_server::client::{self, Client};
 use fl_server::server::{self, Config, Handle};
+use fl_server::tail::Tail;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::net::{SocketAddr, TcpListener};
@@ -48,16 +54,17 @@ fn main() {
         report("handed over", &mut handed);
         return;
     }
+    let rejoin_mb = flag("--rejoin", 0);
+    if rejoin_mb > 0 {
+        return rejoin(&dir, rejoin_mb);
+    }
     let nodes = start_cluster(&dir, snap_every);
     let addrs: Vec<SocketAddr> = nodes.iter().map(Handle::addr).collect();
 
     // One write through, so a leader is elected before the clock starts.
     let mut c = Client::new(addrs.clone());
     c.put(b"warmup", b"").expect("cluster never served a write");
-    for i in 0..flag("--fill", 0) * 2 {
-        let key = format!("fill{i}").into_bytes();
-        c.put(&key, &vec![b'f'; 1 << 19]).expect("fill");
-    }
+    fill(&mut c, flag("--fill", 0));
 
     let start = Instant::now();
     let end = start + Duration::from_secs(secs);
@@ -137,6 +144,59 @@ fn longest_put(dir: &std::path::Path, hand_over: bool) -> Duration {
     longest
 }
 
+/// Writes `mb` megabytes, each half of one under its own key.
+fn fill(c: &mut Client, mb: u64) {
+    for i in 0..mb * 2 {
+        let key = format!("fill{i}").into_bytes();
+        c.put(&key, &vec![b'f'; 1 << 19]).expect("fill");
+    }
+}
+
+fn rejoin(dir: &std::path::Path, mb: u64) {
+    let mut nodes = start_cluster(dir, 10);
+    let addrs: Vec<SocketAddr> = nodes.iter().map(Handle::addr).collect();
+    let mut c = Client::new(addrs.clone());
+    c.put(b"warmup", b"").expect("a leader");
+    let l = nodes.iter().position(Handle::is_leader).expect("a leader");
+    let f = (l + 1) % 3;
+    nodes.remove(f).stop().expect("node failed");
+    fill(&mut c, mb);
+    let committed = |i: usize, after| {
+        let changes = Tail::new(vec![addrs[i]]).poll(after).ok()?;
+        let (Changes::Keys { upto, .. } | Changes::Compacted { upto }) = changes;
+        Some(upto)
+    };
+    let target = committed(l, 0).expect("the leader answers");
+
+    let start = Instant::now();
+    let listener = TcpListener::bind(addrs[f]).expect("bind the same port");
+    nodes.push(start_node(dir, f, &addrs, listener, 10));
+    let (mut puts, mut asks) = (Vec::new(), Vec::new());
+    loop {
+        let t = Instant::now();
+        let upto = committed(f, target - 1);
+        asks.push(t.elapsed());
+        // Asked for what follows an index it hasn't reached, a node answers
+        // with that index.
+        if upto.is_some_and(|upto| upto >= target) {
+            break;
+        }
+        let t = Instant::now();
+        c.put(b"key", &[b'v'; 100]).expect("request timed out");
+        puts.push(t.elapsed());
+    }
+    println!(
+        "{mb} MB behind: caught up in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    report("put", &mut puts);
+    report("ask the follower", &mut asks);
+    for n in nodes {
+        n.stop().expect("node failed");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn start_cluster(dir: &std::path::Path, snap_every: u64) -> Vec<Handle> {
     let _ = std::fs::remove_dir_all(dir);
     let listeners: Vec<TcpListener> = (0..3)
@@ -148,16 +208,24 @@ fn start_cluster(dir: &std::path::Path, snap_every: u64) -> Vec<Handle> {
         .collect();
     (0..3)
         .zip(listeners)
-        .map(|(id, l)| {
-            let cfg = Config {
-                id,
-                addrs: addrs.clone(),
-                dir: dir.join(id.to_string()),
-                snap_every,
-            };
-            server::spawn(cfg, l).expect("start node")
-        })
+        .map(|(id, l)| start_node(dir, id, &addrs, l, snap_every))
         .collect()
+}
+
+fn start_node(
+    dir: &std::path::Path,
+    id: usize,
+    addrs: &[SocketAddr],
+    listener: TcpListener,
+    snap_every: u64,
+) -> Handle {
+    let cfg = Config {
+        id: id as u32,
+        addrs: addrs.to_vec(),
+        dir: dir.join(id.to_string()),
+        snap_every,
+    };
+    server::spawn(cfg, listener).expect("start node")
 }
 
 /// `count  p50  p99  max`, in milliseconds.
