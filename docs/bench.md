@@ -9,7 +9,7 @@ cargo run --release -p fl-server --bin fl-bench -- --clients 8 --secs 10 --reads
 
 `fl-bench` starts the three nodes in one process, waits for one write to
 get through (so the election isn't timed), then runs closed-loop clients
-for 10 s. Each request is a get with probability R%, otherwise a 100-byte
+for `--secs`. Each request is a get with probability R%, otherwise a 100-byte
 put, on one of 1,000 keys. Gets go through ReadIndex (D5); puts through
 the log. Latency is measured at the client, from send to answer.
 
@@ -18,26 +18,31 @@ SN560 NVMe SSD, Windows 11 Home. A 100-byte write plus fsync takes about
 1 ms on this disk. It is a laptop, not a server: treat the numbers as
 relative.
 
-## Results (at 6ffd906)
+## Results (at d752e54)
 
-| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 | ops/s at 7b65763 | p50 at 7b65763 |
+| Reads | Clients | ops/s | p50 | p99 | get p50 | put p50 | ops/s at v0.1.0 | p99 at v0.1.0 |
 |---|---|---|---|---|---|---|---|---|
-| 50% | 1 | 511 | 1.2 ms | 4.5 ms | 0.8 ms | 3.0 ms | 509 | 1.3 ms |
-| 50% | 8 | 1,202 | 6.6 ms | 12.3 ms | 5.4 ms | 7.3 ms | 1,185 | 6.7 ms |
-| 50% | 32 | 3,173 | 9.1 ms | 22.6 ms | 9.4 ms | 8.6 ms | 2,824 | 10.3 ms |
-| 95% | 1 | 1,037 | 0.7 ms | 4.2 ms | 0.7 ms | 3.5 ms | 1,066 | 0.7 ms |
-| 95% | 8 | 3,329 | 1.5 ms | 7.7 ms | 1.5 ms | 4.2 ms | 3,027 | 1.9 ms |
-| 95% | 32 | 4,483 | 6.8 ms | 15.0 ms | 6.8 ms | 7.7 ms | 3,549 | 8.7 ms |
-
-7b65763 is the last commit before gets that arrive together shared one
-ReadIndex round (#33). That helps when many gets wait at once, and does
-nothing for one client.
+| 50% | 1 | 558 | 1.1 ms | 4.8 ms | 0.7 ms | 2.8 ms | 465 | 7.2 ms |
+| 50% | 8 | 1,293 | 5.9 ms | 12.7 ms | 5.2 ms | 6.8 ms | 1,143 | 14.0 ms |
+| 50% | 32 | 3,793 | 8.4 ms | 15.0 ms | 8.7 ms | 8.2 ms | 3,192 | 17.9 ms |
+| 95% | 1 | 1,049 | 0.7 ms | 4.2 ms | 0.7 ms | 3.3 ms | 886 | 6.9 ms |
+| 95% | 8 | 4,150 | 1.3 ms | 6.5 ms | 1.2 ms | 3.4 ms | 3,310 | 7.2 ms |
+| 95% | 32 | 5,836 | 5.2 ms | 12.4 ms | 5.1 ms | 5.9 ms | 5,271 | 11.7 ms |
 
 Each number is the median of five 2 s runs, the two versions taking turns
-so that a slow spell of the disk hits both. **Compare within this table
-only: the laptop varies by day.** An earlier version of this page had
-c11f285 at 3,944 ops/s (50% reads, 32 clients) and 6,604 (95%). Run again
-on the day of this table, the same commit did 2,867 and 3,534.
+so that a slow spell of the disk hits both. Single runs vary a lot: with 8
+clients and 50% reads, d752e54 did between 669 and 1,806 ops/s. So the
+differences of 10 to 25% are a trend over six workloads, not six separate
+results.
+
+**Compare within a table only: the laptop varies by day.** An earlier version
+of this page had c11f285 at 3,944 ops/s (50% reads, 32 clients) and 6,604
+(95%). Run again on another day, the same commit did 2,867 and 3,534.
+
+Gets that arrive together share one ReadIndex round since #33. Measured the
+same way against the commit before it, 32 clients went from 2,824 to 3,173
+ops/s with 50% reads and from 3,549 to 4,483 with 95%. One client gained
+nothing.
 
 Sending entries before syncing them (#24) was measured the same way, on
 another day, with one client and 50% reads: a put's p50 went from 3.7 ms
