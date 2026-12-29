@@ -54,6 +54,8 @@
 - A node goes on serving while it saves a snapshot, which it now writes 1 MiB
   at a time (#68). With 50 MB of state the longest put of a run went from 535
   ms to 155 ms. The format of the snapshot file changed.
+- A follower writes a snapshot from the leader to disk chunk by chunk, not all
+  of it after the last one (#70).
 
 ## 0.1.0 (2026-12-22)
 

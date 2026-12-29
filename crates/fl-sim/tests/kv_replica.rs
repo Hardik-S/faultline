@@ -453,3 +453,41 @@ fn an_installed_snapshot_overtakes_one_being_saved() {
     c.restart(f);
     assert_eq!(c.nodes[f].snapshot(), c.nodes[l].snapshot());
 }
+
+/// A follower with a snapshot of its own due is sent one by the leader. It
+/// doesn't begin its own meanwhile, or each would push the other out of the
+/// file. Once that transfer is given up for entries, its own is due again.
+#[test]
+fn a_follower_receiving_a_snapshot_does_not_begin_its_own() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    let a = open(&mut c, l);
+    c.run(50);
+    let (term, commit) = (c.nodes[l].term(), c.nodes[f].commit_index());
+    let due = |c: &Cluster| c.nodes[f].snapshot_due(c.nodes[f].commit_index(), 1);
+    assert!(due(&c));
+
+    let chunk = Msg::InstallSnapshot {
+        term,
+        index: commit + 2,
+        snap_term: term,
+        round: 0,
+        offset: 0,
+        done: false,
+        data: vec![1],
+    };
+    c.nodes[f]
+        .step(&mut c.envs[f], l as u32, &chunk.encode())
+        .unwrap();
+    assert!(!due(&c), "while it receives one");
+    assert!(!c.nodes[f].saving_snapshot());
+
+    for seq in 1..=3 {
+        let data = cmd(a, seq, Op::Delete("x".into()));
+        c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+    }
+    c.run(100);
+    assert!(due(&c), "the entries made that transfer pointless");
+}

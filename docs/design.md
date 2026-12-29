@@ -313,14 +313,17 @@ enough to matter.
   base, the leader sends its snapshot instead of entries, in chunks
   (Figure 13; 1 MiB in fl-server). Each ack names the offset the follower
   has reached, which calls for the next chunk; a heartbeat sends the
-  current one again, in case it was lost. The follower keeps the chunks in
-  memory, so one that restarts midway starts over, as does a transfer
-  when the leader changes or takes a newer snapshot. After the last chunk
-  the follower saves the snapshot and compacts behind it, keeping any
-  suffix that matches at the snapshot's index. Its `Replica` loads the new state on its next
-  `apply`, the same path a restart takes. In CI's campaigns every node
+  current one again, in case it was lost. The follower writes each chunk to
+  the snapshot file as a piece of a save, so the last one costs it no more
+  than the others. It doesn't resume a transfer: one starts over when the
+  follower restarts, the leader changes, or the leader takes a newer
+  snapshot. After the last chunk the follower compacts its log, keeping any
+  suffix that matches at the snapshot's index. Its `Replica` loads the new
+  state on its next `apply`, the same path a restart takes. A follower
+  begins no snapshot of its own meanwhile: both go to the same file, and
+  each would push the other out. In CI's campaigns every node
   snapshots every 5 to 40 entries, and followers install snapshots about
-  4,800 times per 2,000 seeds at 3 nodes and about 12,000 at 5, in chunks
+  4,900 times per 2,000 seeds at 3 nodes and about 12,200 at 5, in chunks
   of 16 to 512 bytes. Without the follower's check that a chunk starts
   where the last one ended, 96 of 300 seeds fail at 5 nodes.
 
