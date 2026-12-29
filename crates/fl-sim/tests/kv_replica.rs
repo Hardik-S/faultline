@@ -89,7 +89,7 @@ fn replicas_agree_and_rebuild_after_restart() {
 #[test]
 fn restart_loads_the_snapshot_and_applies_the_rest() {
     let put = |k: &str, v: &str| Op::Put(k.into(), v.into());
-    for calls in 0..=14 {
+    for calls in 0.. {
         let mut c = Cluster::new(&[&[], &[], &[]]);
         let mut replicas: Vec<Replica> = (0..3).map(|_| Replica::default()).collect();
         c.run(400);
@@ -106,9 +106,7 @@ fn restart_loads_the_snapshot_and_applies_the_rest() {
         }
         let (index, data) = (replicas[f].applied(), replicas[f].kv.snapshot());
         c.envs[f].disk.die_after = Some(calls);
-        let took = c.nodes[f]
-            .take_snapshot(&mut c.envs[f], index, data)
-            .is_ok();
+        let took = c.snapshot(f, index, data).is_ok();
         if took {
             assert_eq!(c.nodes[f].log().base(), index, "log compacted");
         }
@@ -130,6 +128,9 @@ fn restart_loads_the_snapshot_and_applies_the_rest() {
             "call {calls}"
         );
         assert_eq!(replicas[f].kv, replicas[l].kv, "call {calls}");
+        if took {
+            break; // it needed no more disk calls than that
+        }
     }
 }
 
@@ -153,9 +154,7 @@ fn a_follower_behind_the_snapshot_catches_up_through_it() {
     c.run(100);
     replicas[l].apply(&c.nodes[l]).unwrap();
     let (index, data) = (replicas[l].applied(), replicas[l].kv.snapshot());
-    c.nodes[l]
-        .take_snapshot(&mut c.envs[l], index, data)
-        .unwrap();
+    c.snapshot(l, index, data).unwrap();
     c.nodes[l]
         .propose(&mut c.envs[l], cmd(a, 11, put("y", "11")))
         .unwrap();
@@ -192,9 +191,7 @@ fn a_snapshot_transfer_survives_a_restart_and_a_lost_chunk() {
     c.run(100);
     replica.apply(&c.nodes[l]).unwrap();
     let (index, data) = (replica.applied(), replica.kv.snapshot());
-    c.nodes[l]
-        .take_snapshot(&mut c.envs[l], index, data)
-        .unwrap();
+    c.snapshot(l, index, data).unwrap();
 
     // The link stays cut, and this carries what crosses it by hand. The
     // leader's first append after `now` moves finds the follower behind.
@@ -255,9 +252,7 @@ fn a_snapshot_transfer_ends_while_clients_write() {
     c.run(100);
     replica.apply(&c.nodes[l]).unwrap();
     let (index, data) = (replica.applied(), replica.kv.snapshot());
-    c.nodes[l]
-        .take_snapshot(&mut c.envs[l], index, data)
-        .unwrap();
+    c.snapshot(l, index, data).unwrap();
 
     // From here on the leader's messages are carried by hand, one round trip
     // per millisecond, or one chunk of 16 bytes. A write is about 50.
@@ -280,9 +275,7 @@ fn a_snapshot_transfer_ends_while_clients_write() {
         if c.nodes[l].snapshot_due(replica.applied(), 1) {
             taken += 1;
             let (index, data) = (replica.applied(), replica.kv.snapshot());
-            c.nodes[l]
-                .take_snapshot(&mut c.envs[l], index, data)
-                .unwrap();
+            c.snapshot(l, index, data).unwrap();
         }
     }
     assert!(taken > 1, "it kept taking snapshots: {taken}");
@@ -372,10 +365,91 @@ fn changes_lists_committed_writes_until_they_are_compacted() {
     let mut replica = Replica::default();
     replica.apply(&c.nodes[l]).unwrap();
     let data = replica.kv.snapshot();
-    c.nodes[l]
-        .take_snapshot(&mut c.envs[l], commit, data)
-        .unwrap();
+    c.snapshot(l, commit, data).unwrap();
     let gone = Changes::Compacted { upto: commit };
     assert_eq!(changes(&c.nodes[l], commit - 1, 1000), gone);
     assert_eq!(changes(&c.nodes[l], commit, 1000), keys(commit, &[]));
+}
+
+/// A large state is saved a piece at a time, and the node commits writes in
+/// between. The log keeps every entry until the last piece is on disk. A
+/// restart before that finds none of the snapshot, and one after it all.
+#[test]
+fn writes_commit_while_a_snapshot_is_saved() {
+    for finish in [false, true] {
+        let mut c = Cluster::new(&[&[], &[], &[]]);
+        let mut replica = Replica::default();
+        c.run(400);
+        let l = c.leader();
+        let a = open(&mut c, l);
+        let data = cmd(a, 1, Op::Put("big".into(), vec![b'v'; 200]));
+        c.nodes[l].propose(&mut c.envs[l], data).unwrap();
+        c.run(50);
+        replica.apply(&c.nodes[l]).unwrap();
+        let (index, data) = (replica.applied(), replica.kv.snapshot());
+        let pieces = data.len().div_ceil(16) as u64;
+        c.nodes[l]
+            .take_snapshot(&mut c.envs[l], index, data)
+            .unwrap();
+        for i in 1..pieces {
+            c.nodes[l].save_snapshot_piece(&mut c.envs[l]).unwrap();
+            assert!(!c.nodes[l].snapshot_due(u64::MAX, 1), "one at a time");
+            let data = cmd(a, 1 + i, Op::Put("n".into(), i.to_string().into()));
+            let at = c.nodes[l].propose(&mut c.envs[l], data).unwrap().unwrap();
+            c.run(5);
+            assert_eq!(c.nodes[l].commit_index(), at);
+            assert_eq!(c.nodes[l].log().base(), 0, "not compacted yet");
+        }
+        if finish {
+            c.nodes[l].save_snapshot_piece(&mut c.envs[l]).unwrap();
+        }
+        assert_eq!(c.nodes[l].saving_snapshot(), !finish);
+        c.restart(l);
+        let base = if finish { index } else { 0 };
+        assert_eq!(c.nodes[l].snapshot().index, base);
+        assert_eq!(c.nodes[l].log().base(), base);
+
+        c.run(1000);
+        let mut replica = Replica::default();
+        replica.apply(&c.nodes[l]).unwrap();
+        let last = (pieces - 1).to_string();
+        assert_eq!(replica.kv.get(b"n"), Some(last.as_bytes()));
+        assert_eq!(replica.kv.get(b"big"), Some(&[b'v'; 200][..]));
+    }
+}
+
+/// A follower that is still saving its own snapshot gets a later one from the
+/// leader: that one is installed, and the rest of its own is never written.
+#[test]
+fn an_installed_snapshot_overtakes_one_being_saved() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    let mut replica = Replica::default();
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    let a = open(&mut c, l);
+    let put = |seq| cmd(a, seq, Op::Put("k".into(), vec![b'v'; 50]));
+    c.run(50);
+    replica.apply(&c.nodes[f]).unwrap();
+    let (index, data) = (replica.applied(), replica.kv.snapshot());
+    c.nodes[f]
+        .take_snapshot(&mut c.envs[f], index, data)
+        .unwrap();
+    c.nodes[f].save_snapshot_piece(&mut c.envs[f]).unwrap();
+    assert!(c.nodes[f].saving_snapshot());
+
+    c.isolate(f as u32);
+    c.nodes[l].propose(&mut c.envs[l], put(1)).unwrap();
+    c.run(50);
+    let mut replica = Replica::default();
+    replica.apply(&c.nodes[l]).unwrap();
+    let later = replica.applied();
+    c.snapshot(l, later, replica.kv.snapshot()).unwrap();
+    c.cut.clear();
+    c.run(100);
+    assert_eq!(c.nodes[f].snapshot().index, later, "installed");
+    assert!(!c.nodes[f].saving_snapshot());
+    c.nodes[f].save_snapshot_piece(&mut c.envs[f]).unwrap();
+    c.restart(f);
+    assert_eq!(c.nodes[f].snapshot(), c.nodes[l].snapshot());
 }
