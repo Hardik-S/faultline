@@ -73,6 +73,19 @@ before (medians of two runs of ten saves), and 227 and 272 ms after. In the
 benchmark above, that is lost in the noise: with the rule from #58, a run has
 at most a snapshot or two.
 
+Since #68 a node writes its snapshot 1 MiB at a time and serves clients in
+between. Seven runs each way, taking turns, medians with the range in
+brackets:
+
+| | ops/s | p99 | longest put |
+|---|---|---|---|
+| Saved in one step (f4a8992) | 1,067 (666 to 1,177) | 13.8 ms | 535 ms (357 to 1,304) |
+| Saved in pieces (#68) | 1,104 (544 to 1,178) | 24.0 ms | 155 ms (78 to 208) |
+
+The same work is spread over more puts, so the p99 went up as the longest
+put came down. What is left of that one is mostly encoding the 50 MB in one
+step, 80 to 120 ms in a run that timed it.
+
 ## Stopping the leader (at 3cd4c53)
 
 ```

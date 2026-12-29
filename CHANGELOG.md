@@ -51,6 +51,9 @@
   longer be sent a new one forever before it has the last one whole.
 - A save writes the snapshot once, not twice (#60). Saving 50 MB went from
   about 460 ms to 250 ms.
+- A node goes on serving while it saves a snapshot, which it now writes 1 MiB
+  at a time (#68). With 50 MB of state the longest put of a run went from 535
+  ms to 155 ms. The format of the snapshot file changed.
 
 ## 0.1.0 (2026-12-22)
 
