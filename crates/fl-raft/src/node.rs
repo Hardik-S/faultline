@@ -252,18 +252,20 @@ impl Node {
     }
 
     /// Whether a node that has applied through `applied` should snapshot: at
-    /// least `every` entries after the last one, and once the log is as large
-    /// as that one. So over time snapshots write about as much as the log
+    /// least `every` entries after the last one, once the log is as large as
+    /// that one, and not while it still saves one. So over time snapshots write about as much as the log
     /// does, however large the state is. It also gives a transfer time to
     /// end, as a newer snapshot starts it over: a follower that receives
     /// faster than clients write has the whole of this one by then.
     pub fn snapshot_due(&self, applied: u64, every: u64) -> bool {
         let last = self.snapshots.latest();
-        applied >= last.index + every && self.log.bytes() >= last.data.len()
+        !self.saving_snapshot()
+            && applied >= last.index + every
+            && self.log.bytes() >= last.data.len()
     }
 
-    /// Saves `data`, the state machine as of `index`, as the latest snapshot
-    /// and compacts the log behind it. `index` must be committed (only
+    /// Begins to save `data`, the state machine as of `index`, as a snapshot.
+    /// `save_snapshot_piece` does the rest. `index` must be committed (only
     /// committed entries are applied). One at or below the latest snapshot
     /// is ignored.
     pub fn take_snapshot(
@@ -284,8 +286,25 @@ impl Node {
             .term_at(index)
             .expect("base <= snapshot < index <= commit <= last");
         self.snapshots
-            .save(env.disk(), Snapshot { index, term, data })?;
-        self.log.compact(env.disk(), index, term)
+            .begin(env.disk(), Snapshot { index, term, data })
+    }
+
+    /// Whether a snapshot is being saved, so that `save_snapshot_piece` has
+    /// more to write.
+    pub fn saving_snapshot(&self) -> bool {
+        self.snapshots.saving()
+    }
+
+    /// Writes the next `max_bytes` of the snapshot being saved, if any. A
+    /// large state takes many calls, and between them the node goes on
+    /// voting, replicating and committing. Once all of it is durable it is
+    /// the latest snapshot, and the log is compacted behind it.
+    pub fn save_snapshot_piece(&mut self, env: &mut dyn Env) -> io::Result<()> {
+        if self.snapshots.write_piece(env.disk(), self.cfg.max_bytes)? {
+            let (index, term) = (self.snapshot().index, self.snapshot().term);
+            self.log.compact(env.disk(), index, term)?;
+        }
+        Ok(())
     }
 
     pub fn deadline(&self) -> Nanos {
@@ -682,7 +701,8 @@ impl Node {
                 // (a duplicate, or one sent before our acks arrived). Past
                 // it, the snapshot replaces what we applied: save it, drop
                 // the log it covers (keeping any matching suffix), and the
-                // state machine loads it (see `snapshot`).
+                // state machine loads it (see `snapshot`). A snapshot of our
+                // own still being saved is behind it, and is dropped.
                 if index > self.commit {
                     let Some(data) = self.receive_chunk(index, offset, done, &data) else {
                         let held = self.incoming.as_ref().map_or(0, |i| i.data.len());

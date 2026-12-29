@@ -280,7 +280,11 @@ fn node_loop(
     let mut hand_over_by = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        let wait = node.deadline().saturating_sub(env.now()).min(10 * MS);
+        let wait = if node.saving_snapshot() {
+            0 // only take what is queued: there is a piece to write
+        } else {
+            node.deadline().saturating_sub(env.now()).min(10 * MS)
+        };
         // Wait for one event, then take whatever else is already queued,
         // so the writes among them share one proposal (group commit).
         let first = match rx.recv_timeout(Duration::from_nanos(wait)) {
@@ -409,6 +413,7 @@ fn node_loop(
         if node.snapshot_due(applied, cfg.snap_every) {
             node.take_snapshot(&mut env, applied, replica.kv.snapshot())?;
         }
+        node.save_snapshot_piece(&mut env)?;
         leader.store(node.role() == Role::Leader, Ordering::Relaxed);
     }
     Ok(())

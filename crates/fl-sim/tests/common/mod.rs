@@ -9,6 +9,7 @@ use fl_raft::node::{Config, Msg, Node, Role};
 use fl_raft::stable::{HardState, Stable};
 use fl_sim::SimEnv;
 use std::collections::BTreeSet;
+use std::io;
 
 pub const MS: u64 = 1_000_000;
 
@@ -115,6 +116,17 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// Node `i` saves `data`, the state as of `index`, as a snapshot. Every
+    /// piece of it, unless a disk call fails.
+    pub fn snapshot(&mut self, i: usize, index: u64, data: Vec<u8>) -> io::Result<()> {
+        let (node, env) = (&mut self.nodes[i], &mut self.envs[i]);
+        node.take_snapshot(env, index, data)?;
+        while node.saving_snapshot() {
+            node.save_snapshot_piece(env)?;
+        }
+        Ok(())
     }
 
     /// Cuts node `i` off from everyone, both ways.

@@ -272,11 +272,12 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 222 of 300 seeds at 3 nodes.
-- **Durability:** a snapshot is the only record in one of two WAL-framed
-  files. A save writes the new one to the other file, syncs it, and then
-  empties the old file. A crash before the sync leaves the old snapshot,
-  and one after it leaves both, of which the higher index is the newer.
+  `--snapshot-without-sessions` fails on 220 of 300 seeds at 3 nodes.
+- **Durability:** a snapshot is alone in one of two WAL-framed files. A
+  save writes the new one to the other file in pieces, each synced, and then
+  empties the old file. The last piece is marked. A crash before it is
+  synced leaves the old snapshot, and one after it leaves both, of which the
+  higher index is the newer.
   Term and vote have no such order (`fl_raft::latest`). They are appended
   to one file until it passes 4 KiB. Then the current value is copied to
   the other file first, so that both end with the same record during the
@@ -291,6 +292,15 @@ enough to matter.
   over, and by count alone one could be due before the last chunk was
   through, every time. The price is a log of up to about the state's size
   on top of the state, on disk and in memory.
+- **Saving goes on in between:** writing 50 MB takes a quarter of a second
+  or more, which would hold up every write, and an election timeout is 300
+  ms. So the node loop writes a piece (1 MiB) per turn and handles what
+  arrived in between. There is no thread for it: the simulator drives the
+  same code and crashes nodes between pieces. A newer snapshot from the
+  leader takes the place of a save under way. Encoding the state is still
+  one step, because the state must not change under it: about 100 ms for 50
+  MB. Avoiding that takes a state machine that can be read as of an index,
+  which the LSM engine could offer (#38).
 - **Compaction without rename:** the log alternates between two files.
   Compaction writes the surviving suffix to the other file under a
   header (base index, base term, generation), syncs it, then empties the
@@ -310,7 +320,7 @@ enough to matter.
   suffix that matches at the snapshot's index. Its `Replica` loads the new state on its next
   `apply`, the same path a restart takes. In CI's campaigns every node
   snapshots every 5 to 40 entries, and followers install snapshots about
-  4,900 times per 2,000 seeds at 3 nodes and about 12,300 at 5, in chunks
+  4,800 times per 2,000 seeds at 3 nodes and about 12,000 at 5, in chunks
   of 16 to 512 bytes. Without the follower's check that a chunk starts
   where the last one ended, 96 of 300 seeds fail at 5 nodes.
 

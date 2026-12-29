@@ -740,29 +740,35 @@ fn run(
                 }
             }
 
+            // Begin a snapshot if one is due, and write one piece of it for
+            // each event here, so other events and crashes come in between.
             let applied = slot.replica.applied();
+            let mut env = NodeEnv {
+                now: slot.clock.local(now),
+                rng: &mut rng,
+                disk: &mut slot.disk,
+                outbox: Vec::new(),
+            };
+            let mut saved = Ok(());
             if node.snapshot_due(applied, snap_every) {
-                let mut env = NodeEnv {
-                    now: slot.clock.local(now),
-                    rng: &mut rng,
-                    disk: &mut slot.disk,
-                    outbox: Vec::new(),
-                };
                 let data = if faults.snapshot_without_sessions {
                     slot.replica.kv.without_sessions().snapshot()
                 } else {
                     slot.replica.kv.snapshot()
                 };
-                match node.take_snapshot(&mut env, applied, data) {
-                    Err(_) if slot.disk.stops_node() => {
-                        slot.go_down(now, &mut rng);
-                        ("power", now, id).hash(&mut trace);
-                        continue;
-                    }
-                    r => r.map_err(|e| fail(now, format!("node {id}: {e}")))?,
+                saved = node.take_snapshot(&mut env, applied, data);
+            }
+            match saved.and_then(|()| node.save_snapshot_piece(&mut env)) {
+                Err(_) if slot.disk.stops_node() => {
+                    slot.go_down(now, &mut rng);
+                    ("power", now, id).hash(&mut trace);
+                    continue;
                 }
-                slot.snap_index = applied;
-                ("snapshot", now, id, applied).hash(&mut trace);
+                r => r.map_err(|e| fail(now, format!("node {id}: {e}")))?,
+            }
+            if node.snapshot().index > slot.snap_index {
+                slot.snap_index = node.snapshot().index;
+                ("snapshot", now, id, slot.snap_index).hash(&mut trace);
             }
 
             // Answer confirmed reads once the replica has caught up to them.
