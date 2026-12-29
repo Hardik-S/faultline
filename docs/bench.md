@@ -86,6 +86,27 @@ The same work is spread over more puts, so the p99 went up as the longest
 put came down. What is left of that one is mostly encoding the 50 MB in one
 step, 80 to 120 ms in a run that timed it.
 
+## A follower that fell behind
+
+```
+cargo run --release -p fl-server --bin fl-bench -- --rejoin 50
+```
+
+A follower is down while 50 MB are written, so the leader's log no longer
+reaches back to it. Then it starts again and gets the leader's snapshot in
+chunks of 1 MiB. Meanwhile one client writes in a closed loop, and the
+follower is asked after each put how far it is. Nine runs each way, taking
+turns, medians with the range in brackets:
+
+| Follower writes the snapshot | caught up in | longest put | follower's longest silence |
+|---|---|---|---|
+| after the last chunk (7867ae7) | 0.90 s (0.73 to 1.14) | 15.8 ms (13.7 to 19.2) | 178 ms (127 to 252) |
+| chunk by chunk (#70) | 0.90 s (0.88 to 1.13) | 13.1 ms (11.2 to 15.0) | 58 ms (31 to 67) |
+
+Two fsyncs per chunk cost nothing that shows in the time to catch up. The
+puts don't depend on this follower, as the other two nodes are a majority.
+Its silence matters when one of those fails.
+
 ## Stopping the leader (at 3cd4c53)
 
 ```
