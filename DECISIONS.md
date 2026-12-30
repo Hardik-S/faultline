@@ -130,3 +130,10 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 - **Nothing retries a failed fsync.** On Linux it can drop the bytes it was writing, mark them clean, and let the next fsync succeed without them (Rebello et al., *Can Applications Recover from fsync Failures?*, ATC '20). So a `Db`, a `Wal` or a Raft node that got an error is dropped and reopened.
 - **Reopening writes the unvouched tail again.** What the last marker doesn't cover reads back fine from the OS's cache, but may not be on the disk and may never get there. Syncing it isn't enough, so `Wal::open` cuts it off and appends it again (BUGS.md #5).
 - **The cost:** each open rewrites at least the last marker. If power fails before the new one is synced, the last batch has no marker until the next sync, so rot in it during that time would pass for a torn tail (D12). That takes two faults in one short window. Closing it needs a second copy of the tail.
+
+## D14. One read can name many keys (extends D5)
+- **It takes one ReadIndex round**, the one all gets of that loop turn share, and isn't in the log. A client that needs 24 keys waits for one round, not 24.
+- **Its values are from one moment.** The replica reads them all between two applied entries, so no write shows without the writes that finished before it began.
+- **This isn't the multi-key transaction D1 leaves out.** It only reads, and it needs no locks or versions, because one thread applies all writes to a single group. Split over several groups, it would need both.
+- **Too much is refused, not cut short.** Over 4 MiB of values the client gets an error. Part of an answer plus a second request would be two moments.
+- **The checker sees one get per key.** It checks each key on its own (D8), so it can't tell one moment from several. A test over TCP checks that directly, with two keys that one client writes in turn.

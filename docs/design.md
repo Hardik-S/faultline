@@ -251,9 +251,11 @@ A leader serves no reads until an entry of its own term has committed,
 since until then its commit index may be behind what an earlier leader
 committed. Over TCP, the gets that arrive in one turn of the node loop
 share a round, since one round proves the same thing for all of them.
+For the same reason one get can name many keys (D14): the leader reads
+them all between two applied entries, so they are from one moment.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 160 of 300 seeds then fail linearizability.
+replica, and 163 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
@@ -353,7 +355,7 @@ unanswered, the outcome is unknown and the caller gets an error.
 
 In the campaign clients come and go and limits are 5 to 40 entries, so
 sessions expire while retries are in flight: over 2,000 seeds at 3 nodes,
-2,682 requests were given up that way. The history keeps them as pending,
+2,039 requests were given up that way. The history keeps them as pending,
 free to have happened or not.
 
 Over TCP (`fl-server`) the same protocol runs as frames: a node that
@@ -496,10 +498,10 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 285 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 160 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 222 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 222 / 300 |
+| `--lying-fsync` | forgotten votes and log entries | 288 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 163 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 237 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 233 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
