@@ -4,7 +4,7 @@
 //! opens its session before its first write; gets don't need one.
 
 use crate::frame;
-use crate::server::{EXPIRED, MALFORMED, MAX_REQUEST, NOT_LEADER, OK, TOO_BIG};
+use crate::server::{EXPIRED, MALFORMED, MAX_REQUEST, NOT_LEADER, OK, TOO_BIG, TOO_MANY};
 use fl_kv::{Command, MAX_IDLE, Op, Reply, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -55,6 +55,20 @@ impl Client {
         match self.call(Op::Get(key.to_vec()))? {
             Reply::Value(v) => Ok(v),
             r => Err(unexpected(&r)),
+        }
+    }
+
+    /// The values of `keys`, in their order and all from one moment: if a
+    /// write shows, so does every write that finished before it began. The
+    /// keys must fit in `MAX_REQUEST` and the values in `MAX_VALUES`, or it
+    /// fails with `InvalidInput`.
+    pub fn get_many(&mut self, keys: Vec<Vec<u8>>) -> io::Result<Vec<Option<Vec<u8>>>> {
+        let n = keys.len();
+        // No nonce: the connection says which answer is whose.
+        let answer = self.send(&Request::GetMany { nonce: 0, keys })?;
+        match answer.and_then(|a| Reply::decode(&a)) {
+            Some(Reply::Values(values)) if values.len() == n => Ok(values),
+            r => Err(bad(&format!("unexpected reply {r:?}"))),
         }
     }
 
@@ -154,6 +168,7 @@ impl Client {
             }
             Some((&EXPIRED, [])) => Ok(Answer::Expired),
             Some((&TOO_BIG, [])) => Ok(Answer::Refused(REQUEST_TOO_BIG)),
+            Some((&TOO_MANY, [])) => Ok(Answer::Refused("the values are over 4 MiB together")),
             Some((&MALFORMED, [])) => {
                 Ok(Answer::Refused("the server could not decode the request"))
             }

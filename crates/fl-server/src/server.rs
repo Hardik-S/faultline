@@ -813,6 +813,48 @@ mod tests {
         }
     }
 
+    /// One client writes 1, 2, 3 and so on to `a`, each time then to `b`. At
+    /// any moment `a` is level with `b` or one ahead, and every read of both
+    /// has to show that, whichever it names first.
+    #[test]
+    fn many_keys_are_read_at_one_moment() {
+        let nodes = cluster("moment", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let keys = [[b"a", b"b"], [b"b", b"a"]].map(|ks| ks.map(|k| k.to_vec()).to_vec());
+            for (ahead, keys) in keys.into_iter().enumerate() {
+                let mut c = crate::client::Client::new(addrs.clone());
+                let done = &done;
+                s.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let read = c.get_many(keys.clone()).unwrap();
+                        let number = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, |v| v[0]);
+                        let (a, b) = (number(&read[ahead]), number(&read[1 - ahead]));
+                        assert!(a == b || a == b + 1, "a is {a} and b is {b}");
+                    }
+                });
+            }
+            let mut c = crate::client::Client::new(addrs.clone());
+            for i in 1..=100 {
+                c.put(b"a", &[i]).unwrap();
+                c.put(b"b", &[i]).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let mut c = crate::client::Client::new(addrs);
+        let hundred = Some(vec![100]);
+        let read = c.get_many(vec![b"a".to_vec(), b"b".to_vec()]).unwrap();
+        assert_eq!(read, [hundred.clone(), hundred]);
+        assert_eq!(c.get_many(vec![]).unwrap(), []);
+        c.put(b"big", &vec![7; MAX_VALUES / 8]).unwrap();
+        let e = c.get_many(vec![b"big".to_vec(); 9]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
     /// The same value many times over counts each time.
     #[test]
     fn a_get_of_too_much_is_refused() {
