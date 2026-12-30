@@ -77,6 +77,26 @@ fn client(
             Op::Get(_) => &mut reader,
             _ => &mut writer,
         };
+        // Some reads take all the keys at once: a get of each, in one span.
+        if matches!(op, Op::Get(_)) && rng.random_bool(0.3) {
+            let values = c.get_many(KEYS.map(Vec::from).to_vec()).ok();
+            answered.fetch_add(u64::from(values.is_some()), Ordering::Relaxed);
+            let complete = values.is_some().then(now);
+            for (k, key) in KEYS.into_iter().enumerate() {
+                let value = values.as_ref().map(|values| values[k].clone());
+                if let Some(v) = &value {
+                    seen[k] = v.clone();
+                }
+                events.push(Event {
+                    client: id,
+                    invoke,
+                    complete,
+                    op: Op::Get(key.into()),
+                    result: value.map(Reply::Value),
+                });
+            }
+            continue;
+        }
         let result = c.call(op.clone()).ok();
         answered.fetch_add(u64::from(result.is_some()), Ordering::Relaxed);
         if let Some(Reply::Value(v)) = &result {
