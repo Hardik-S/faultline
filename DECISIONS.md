@@ -137,3 +137,8 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 - **This isn't the multi-key transaction D1 leaves out.** It only reads, and it needs no locks or versions, because one thread applies all writes to a single group. Split over several groups, it would need both.
 - **Too much is refused, not cut short.** Over 4 MiB of values the client gets an error. Part of an answer plus a second request would be two moments.
 - **The checker sees one get per key.** It checks each key on its own (D8), so it can't tell one moment from several. A test over TCP checks that directly, with two keys that one client writes in turn.
+
+## D15. The simulator checks that a read of many keys is of one moment (replaces the last point of D14)
+- **Replaying the log gives every state the keys were ever in.** All nodes agree on that log, and the simulator keeps it. The values of each read of all keys must be one of those states.
+- **It adds to the linearizability check, and doesn't replace it.** An old state passes here, and the check per key finds it. Two current values that never met pass there, and this one finds them.
+- **The planted fault:** `--torn-reads` takes the first key's value 100 ms before the others. It fails 114 of 300 seeds, all of them through this check alone.

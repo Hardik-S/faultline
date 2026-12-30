@@ -1,6 +1,6 @@
 //! `fl-sim --seeds A..B [--lying-fsync] [--raft NODES [--retry-new-seq]
-//! [--stale-reads] [--snapshot-without-sessions] [--no-client-timeout]
-//! [--max-faults K]]`:
+//! [--stale-reads] [--torn-reads] [--snapshot-without-sessions]
+//! [--no-client-timeout] [--max-faults K]]`:
 //! runs each seed of the storage crash campaign, or with `--raft` the Raft
 //! and KV campaign on a cluster of that many nodes, prints the failing
 //! seeds, and exits 1 if any failed.
@@ -32,6 +32,7 @@ fn main() {
         lying_fsync: lying,
         retry_with_new_seq: has("--retry-new-seq"),
         stale_reads: has("--stale-reads"),
+        torn_reads: has("--torn-reads"),
         snapshot_without_sessions: has("--snapshot-without-sessions"),
         no_client_timeout: has("--no-client-timeout"),
     };

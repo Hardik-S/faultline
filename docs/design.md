@@ -491,6 +491,11 @@ practical: 14 concurrent writes on one key took over 60 s without it, and
 0.8 s with it. A failure names the key and prints its operations as text,
 with client, interval, op and result.
 
+**One moment.** Checking each key alone can't show that the values of a
+`GetMany` were ever there together. So the simulator replays the log that
+all nodes agree on, collects every state the keys were in, and looks each
+such read up in them (D15).
+
 ### Every check has teeth
 
 A check that never fails proves nothing, so each one has a planted fault
@@ -500,6 +505,7 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 |---|---|---|
 | `--lying-fsync` | forgotten votes and log entries | 288 / 300 seeds |
 | `--stale-reads` | reads without ReadIndex | 163 / 300 |
+| `--torn-reads` | a read of all keys at two moments | 114 / 300 |
 | `--retry-new-seq` | retries the session table can't see | 237 / 300 |
 | `--snapshot-without-sessions` | snapshots that forget sessions | 233 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
