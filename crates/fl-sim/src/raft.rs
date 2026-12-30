@@ -93,6 +93,9 @@ impl Clock {
     }
 }
 
+/// What `Request::id` returns.
+type RequestId = (u64, u64);
+
 struct Slot {
     disk: SimDisk,
     clock: Clock,
@@ -111,8 +114,8 @@ struct Slot {
     snap_index: u64,
     replica: Replica,
     /// ReadIndex reads started on this node, by read id: the request's id,
-    /// and the key.
-    reads: BTreeMap<u64, ((u64, u64), Vec<u8>)>,
+    /// and the keys.
+    reads: BTreeMap<u64, (RequestId, Vec<Vec<u8>>)>,
     /// Reads the node confirmed, as `(read id, index)`, waiting for the
     /// replica to apply through `index`.
     ready: Vec<(u64, u64)>,
@@ -150,6 +153,9 @@ struct Client {
     /// `Request::id` of what it last sent, or `(0, 0)`, which is no
     /// request's, once its session has just opened.
     sent: (u64, u64),
+    /// Whether the request in flight reads every key at once. The history
+    /// then has a get for each, from the index in `waiting` on.
+    many: bool,
     /// When the client next acts: sends a new request, or retries.
     at: Nanos,
     /// The request in flight: its index in the history, and the node it was
@@ -203,7 +209,8 @@ pub struct Run {
     pub trace: u64,
     /// Snapshots installed from a leader, over all nodes.
     pub installs: u64,
-    /// Requests the clients made, all checked for linearizability.
+    /// Requests the clients made, all checked for linearizability. A read
+    /// of many keys counts once for each.
     pub ops: u64,
     /// Requests given up because their session had expired.
     pub expired: u64,
@@ -211,13 +218,14 @@ pub struct Run {
     pub settled: u64,
 }
 
-/// Sends a node's answer to the request `e` back over the client's link:
+/// Sends a node's answer to a request back over the client's link:
 /// lost at the network's drop rate, so the client times out and retries
 /// (and the session table answers the retry), or delivered after one of
 /// the network's delays, which is when the client sees it complete.
+/// `events` starts with the request's own.
 fn answer(
     client: &mut Client,
-    e: &mut Event,
+    events: &mut [Event],
     reply: Reply,
     now: Nanos,
     net: &Net,
@@ -227,8 +235,14 @@ fn answer(
         return;
     }
     let at = now + net.delay(rng);
-    e.complete = Some(at);
-    e.result = Some(reply);
+    let replies = match reply {
+        Reply::Values(values) => values.into_iter().map(Reply::Value).collect(),
+        one => vec![one],
+    };
+    for (e, reply) in events.iter_mut().zip(replies) {
+        e.complete = Some(at);
+        e.result = Some(reply);
+    }
     client.waiting = None;
     client.at = at + rng.random_range(0..50 * MS);
 }
@@ -257,7 +271,8 @@ fn config(id: NodeId, n: u32, max_batch: usize, max_bytes: usize) -> Config {
 /// Each node runs on its own clock, from a random offset at 0.8x to 1.25x
 /// real speed, so timeouts differ by up to 1.56x between nodes, and on 0.5%
 /// of events a random node pauses for up to 500 ms, like a stop-the-world GC.
-/// Three clients run gets, puts, deletes and cas on three keys. On 0.5% of
+/// Three clients run gets, puts, deletes and cas on three keys, and reads
+/// of all three at once. On 0.5% of
 /// events the partition changes: it heals, or one link is cut one way, or one
 /// node is cut off both ways, or the cluster splits in two.
 ///
@@ -383,6 +398,7 @@ fn run(
             session: None,
             seq: 0,
             sent: (0, 0),
+            many: false,
             at: 0,
             waiting: None,
             leader: 0,
@@ -484,19 +500,26 @@ fn run(
                             new: Some(value.clone()),
                         },
                     };
+                    client.many = matches!(op, Op::Get(_)) && rng.random_bool(0.3);
                     match &op {
                         Op::Delete(_) => latest.insert(key, None),
                         Op::Get(_) => None,
                         _ => latest.insert(key, Some(value)),
                     };
-                    history.push(Event {
+                    let ops = if client.many {
+                        KEYS.map(|key| Op::Get(key.into())).to_vec()
+                    } else {
+                        vec![op]
+                    };
+                    let first = history.len();
+                    history.extend(ops.into_iter().map(|op| Event {
                         client: client.id,
                         invoke: now,
                         complete: None,
                         op,
                         result: None,
-                    });
-                    history.len() - 1
+                    }));
+                    first
                 }
             };
             let to = client.leader;
@@ -507,6 +530,10 @@ fn run(
                 now + CLIENT_TIMEOUT
             };
             let request = match client.session {
+                _ if client.many => Request::GetMany {
+                    nonce: rng.random(),
+                    keys: KEYS.map(Into::into).to_vec(),
+                },
                 Some(session) => Request::Command(Command {
                     client: session,
                     seq: client.seq,
@@ -555,25 +582,25 @@ fn run(
                 let get = match &request {
                     Request::Command(Command {
                         op: Op::Get(key), ..
-                    }) => Some(key),
+                    }) => Some(vec![key.clone()]),
+                    Request::GetMany { keys, .. } => Some(keys.clone()),
                     _ => None,
                 };
                 let taken = match get {
                     None => node.propose(&mut env, m.payload).map(|i| i.is_some()),
-                    Some(key) if faults.stale_reads => {
+                    Some(keys) if faults.stale_reads => {
                         if let Some(index) = wanted {
-                            let value = slot.replica.kv.get(key).map(<[u8]>::to_vec);
-                            let reply = Reply::Value(value);
-                            answer(client, &mut history[index], reply, now, &net, env.rng);
+                            let reply = slot.replica.kv.get_many(&keys);
+                            answer(client, &mut history[index..], reply, now, &net, env.rng);
                         }
                         Ok(true)
                     }
                     // A get needs no log entry: ReadIndex confirms that this
                     // node still leads, and its replica answers.
-                    Some(key) => {
+                    Some(keys) => {
                         let read = node.read_index(&mut env);
                         if let Some(read) = read {
-                            slot.reads.insert(read, (request.id(), key.clone()));
+                            slot.reads.insert(read, (request.id(), keys));
                         }
                         Ok(read.is_some())
                     }
@@ -717,7 +744,7 @@ fn run(
                 };
                 match a.outcome {
                     Outcome::Reply(reply) => {
-                        answer(client, &mut history[index], reply, now, &net, &mut rng);
+                        answer(client, &mut history[index..], reply, now, &net, &mut rng);
                     }
                     // It sends the request it opened the session for once it
                     // hears. If it doesn't, it times out and opens another.
@@ -778,14 +805,13 @@ fn run(
                 if index > applied {
                     return true;
                 }
-                if let Some((request, key)) = slot.reads.remove(&read) {
+                if let Some((request, keys)) = slot.reads.remove(&read) {
                     let client = clients
                         .iter_mut()
                         .find_map(|c| c.wants(request, id).map(|index| (c, index)));
                     if let Some((client, index)) = client {
-                        let value = slot.replica.kv.get(&key);
-                        let reply = Reply::Value(value.map(<[u8]>::to_vec));
-                        answer(client, &mut history[index], reply, now, &net, &mut rng);
+                        let reply = slot.replica.kv.get_many(&keys);
+                        answer(client, &mut history[index..], reply, now, &net, &mut rng);
                     }
                 }
                 false
