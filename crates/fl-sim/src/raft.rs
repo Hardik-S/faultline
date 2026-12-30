@@ -25,12 +25,12 @@ use crate::SimDisk;
 use crate::net::{Message, Net, NetFaults};
 use fl_check::Event;
 use fl_env::{Disk, Env, Nanos, NodeId, RngCore};
-use fl_kv::{Command, Op, Outcome, Replica, Reply, Request};
+use fl_kv::{Command, Kv, Op, Outcome, Replica, Reply, Request};
 use fl_raft::log::Entry;
 use fl_raft::node::{Config, Node, Role};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use std::collections::{BTreeMap, btree_map};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 
@@ -45,6 +45,8 @@ const CLIENTS: u64 = 3;
 const KEYS: [&str; 3] = ["a", "b", "c"];
 /// How long a client waits for an answer before retrying on another node.
 const CLIENT_TIMEOUT: Nanos = 300 * MS;
+/// Long enough for other clients to write in between.
+const TEAR: Nanos = 100 * MS;
 
 /// One node's view of the world during one call: shared clock and rng, its own
 /// disk, and an outbox the driver moves onto the network afterwards.
@@ -93,6 +95,9 @@ impl Clock {
     }
 }
 
+/// What a key holds, if anything.
+type Value = Option<Vec<u8>>;
+
 /// What `Request::id` returns.
 type RequestId = (u64, u64);
 
@@ -119,6 +124,9 @@ struct Slot {
     /// Reads the node confirmed, as `(read id, index)`, waiting for the
     /// replica to apply through `index`.
     ready: Vec<(u64, u64)>,
+    /// With `torn_reads`, what each read in `reads` got for its first key,
+    /// and when it gets the rest.
+    torn: BTreeMap<u64, (Value, Nanos)>,
 }
 
 impl Slot {
@@ -191,6 +199,10 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
+    /// A read of all keys takes the first one's value when it arrives, and
+    /// the others' `TEAR` later. Each value was current while the read ran,
+    /// so only the check for one moment can tell.
+    pub torn_reads: bool,
     /// Snapshots keep the data but not the session table, so a node that
     /// loads one refuses, as expired, writes the other replicas apply (what
     /// `Kv::snapshot` documents).
@@ -216,6 +228,28 @@ pub struct Run {
     pub expired: u64,
     /// Requests still pending when the faults stopped, all answered since.
     pub settled: u64,
+}
+
+/// Every state the keys were in, from the log all nodes agree on: their
+/// values before the first entry and after each. The history is checked
+/// one key at a time, so it can't tell whether the values of a read of all
+/// keys were ever there together (D15).
+fn states(committed: &BTreeMap<u64, (Entry, u64)>) -> Result<BTreeSet<Vec<Value>>, String> {
+    let mut kv = Kv::default();
+    let mut states = BTreeSet::from([KEYS.map(|_| None).to_vec()]);
+    for (at, (&i, (entry, _))) in (1..).zip(committed) {
+        if i != at {
+            return Err(format!("no node was seen to commit entry {at}"));
+        }
+        if let Some(request) = Request::decode(&entry.data) {
+            kv.apply(i, &request);
+        }
+        states.insert(
+            KEYS.map(|k| kv.get(k.as_bytes()).map(<[u8]>::to_vec))
+                .to_vec(),
+        );
+    }
+    Ok(states)
 }
 
 /// Sends a node's answer to a request back over the client's link:
@@ -390,6 +424,7 @@ fn run(
             replica: Replica::default(),
             reads: BTreeMap::new(),
             ready: Vec::new(),
+            torn: BTreeMap::new(),
         })
         .collect();
     let mut clients: Vec<Client> = (0..CLIENTS)
@@ -415,6 +450,8 @@ fn run(
     // check below runs right after the leader's commit, so the first sighting
     // is the leader's and its term is the committing term.
     let mut committed: BTreeMap<u64, (Entry, u64)> = BTreeMap::new();
+    // Where the history has the gets of each read of all keys.
+    let mut views: Vec<usize> = Vec::new();
     let mut now = 0;
     let mut healed = false;
     let mut settled = 0;
@@ -512,6 +549,9 @@ fn run(
                         vec![op]
                     };
                     let first = history.len();
+                    if client.many {
+                        views.push(first);
+                    }
                     history.extend(ops.into_iter().map(|op| Event {
                         client: client.id,
                         invoke: now,
@@ -600,6 +640,11 @@ fn run(
                     Some(keys) => {
                         let read = node.read_index(&mut env);
                         if let Some(read) = read {
+                            if faults.torn_reads {
+                                let first = slot.replica.kv.get(&keys[0]);
+                                slot.torn
+                                    .insert(read, (first.map(<[u8]>::to_vec), now + TEAR));
+                            }
                             slot.reads.insert(read, (request.id(), keys));
                         }
                         Ok(read.is_some())
@@ -644,6 +689,7 @@ fn run(
                         slot.replica = Replica::default();
                         slot.reads.clear(); // reads in flight died with it
                         slot.ready.clear();
+                        slot.torn.clear();
                     }),
                 },
             };
@@ -802,7 +848,8 @@ fn run(
             slot.ready.extend(node.ready_reads());
             let applied = slot.replica.applied();
             slot.ready.retain(|&(read, index)| {
-                if index > applied {
+                let torn = slot.torn.get(&read);
+                if index > applied || torn.is_some_and(|&(_, rest)| now < rest) {
                     return true;
                 }
                 if let Some((request, keys)) = slot.reads.remove(&read) {
@@ -810,7 +857,12 @@ fn run(
                         .iter_mut()
                         .find_map(|c| c.wants(request, id).map(|index| (c, index)));
                     if let Some((client, index)) = client {
-                        let reply = slot.replica.kv.get_many(&keys);
+                        let mut reply = slot.replica.kv.get_many(&keys);
+                        if let (Some((first, _)), Reply::Values(values)) =
+                            (slot.torn.remove(&read), &mut reply)
+                        {
+                            values[0] = first;
+                        }
                         answer(client, &mut history[index..], reply, now, &net, &mut rng);
                     }
                 }
@@ -951,6 +1003,31 @@ fn run(
         return Err(fail(now, "nothing was ever committed".into()));
     }
     fl_check::check(&history).map_err(|v| fail(now, v.to_string()))?;
+    let states = states(&committed).map_err(|e| fail(now, e))?;
+    for &first in &views {
+        let gets = &history[first..first + KEYS.len()];
+        let values = gets.iter().map(|e| match &e.result {
+            Some(Reply::Value(value)) => Some(value.clone()),
+            _ => None, // no answer
+        });
+        if let Some(values) = values.collect::<Option<Vec<_>>>()
+            && !states.contains(&values)
+        {
+            let shown = values
+                .iter()
+                .map(|v| v.as_deref().map(String::from_utf8_lossy));
+            let shown: Vec<_> = shown.collect();
+            return Err(fail(
+                now,
+                format!(
+                    "client {} read {KEYS:?} at t={}ms as {shown:?}, which they never were at \
+                     one moment",
+                    gets[0].client,
+                    gets[0].invoke / MS
+                ),
+            ));
+        }
+    }
     if let Some(c) = clients.iter().find(|c| c.waiting.is_some()) {
         let (index, to) = c.waiting.expect("found above");
         let e = &history[index];

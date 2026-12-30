@@ -85,6 +85,23 @@ fn reads_without_read_index_are_not_linearizable() {
     assert!(failed > 0);
 }
 
+/// A read of all keys whose values are from two moments fails the run,
+/// though each value on its own is linearizable.
+#[test]
+fn reads_at_two_moments_are_caught() {
+    let faults = Faults {
+        torn_reads: true,
+        ..Faults::default()
+    };
+    let errors: Vec<String> = (0..50)
+        .filter_map(|seed| run_raft(seed, 3, faults).err())
+        .collect();
+    assert!(!errors.is_empty());
+    for e in errors {
+        assert!(e.contains("never were at one moment"), "{e}");
+    }
+}
+
 /// And for snapshots: one that drops the session table makes a node that
 /// loads it refuse writes the other replicas apply, so its data falls
 /// behind theirs, and once it leads, gets return old values (219 of 300
