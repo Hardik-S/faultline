@@ -55,6 +55,12 @@ pub enum Request {
         idle: u64,
     },
     Command(Command),
+    /// Reads all of `keys` as of one moment. It needs no session: doing it
+    /// twice does no harm. `nonce` is as in `Open`.
+    GetMany {
+        nonce: u64,
+        keys: Vec<Vec<u8>>,
+    },
 }
 
 /// What came of a request once applied.
@@ -76,6 +82,8 @@ pub enum Outcome {
 pub enum Reply {
     /// The value a `get` read.
     Value(Option<Vec<u8>>),
+    /// What a `GetMany` read, in the order of its keys.
+    Values(Vec<Option<Vec<u8>>>),
     /// A `put` or `delete` was applied.
     Done,
     /// Whether a `cas` matched and wrote.
@@ -123,6 +131,7 @@ impl Kv {
                 Outcome::Opened(index)
             }
             Request::Command(cmd) => self.command(index, cmd),
+            Request::GetMany { keys, .. } => Outcome::Reply(self.get_many(keys)),
         }
     }
 
@@ -170,14 +179,18 @@ impl Kv {
         self.data.get(key).map(Vec::as_slice)
     }
 
+    pub fn get_many(&self, keys: &[Vec<u8>]) -> Reply {
+        Reply::Values(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+    }
+
     /// The whole state, for a Raft snapshot (D5): the data *and* the session
     /// table. A node that loaded a snapshot without the sessions would refuse
     /// commands every other replica applies, and its data would diverge.
     ///
     /// Format: `version: u8 = 2 | count: u32 LE | (key, value)*` then
     /// `count: u32 LE | (client, seq, used, idle: u64 LE, reply)*`, with byte
-    /// strings as in commands and a reply as `0` + optional value, `1`,
-    /// `2` + `0 | 1`, or `3` for none yet.
+    /// strings as in commands and a reply as `Reply` encodes it, or `3` for
+    /// none yet.
     pub fn snapshot(&self) -> Vec<u8> {
         let mut out = vec![VERSION];
         out.extend_from_slice(&(self.data.len() as u32).to_le_bytes());
@@ -242,8 +255,8 @@ impl Kv {
 /// Where a session in a snapshot has no reply yet. Not a reply's tag.
 const NO_REPLY: u8 = 3;
 
-// A reply as `0` + optional value, `1`, or `2` + `0 | 1`: the same bytes
-// inside a snapshot's session table and, on their own, on the wire to a
+// A reply as `0` + optional value, `1`, `2` + `0 | 1`, or `4 | count: u32 LE`
+// + that many optional values: the same bytes inside a snapshot's session table and, on their own, on the wire to a
 // client (fl-server).
 impl Reply {
     pub fn encode(&self) -> Vec<u8> {
@@ -267,6 +280,13 @@ impl Reply {
             }
             Reply::Done => out.push(1),
             Reply::Cas(matched) => out.extend_from_slice(&[2, u8::from(*matched)]),
+            Reply::Values(values) => {
+                out.push(4); // 3 is NO_REPLY
+                out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                for v in values {
+                    put_opt(out, v);
+                }
+            }
         }
     }
 
@@ -279,6 +299,13 @@ impl Reply {
                 1 => Reply::Cas(true),
                 _ => return None,
             },
+            4 => {
+                let mut values = Vec::new();
+                for _ in 0..r.u32()? {
+                    values.push(r.opt()?);
+                }
+                Reply::Values(values)
+            }
             _ => return None,
         })
     }
@@ -421,18 +448,19 @@ pub fn changes(node: &Node, after: u64, max_bytes: usize) -> Changes {
 }
 
 // Wire format, in a Raft entry's data: `version: u8 = 2 | tag: u8`, then
-// for `Open` (tag 4) `nonce: u64 LE | idle: u64 LE`, and for a command `client: u64 LE |
-// seq: u64 LE` and the op's byte strings, each `len: u32 LE | bytes`, and
-// an optional one as `0`, or `1` and the string. Version 1 had no sessions
+// for `Open` (tag 4) `nonce: u64 LE | idle: u64 LE`, for `GetMany` (tag 5)
+// `nonce: u64 LE | key*`, and for a command `client: u64 LE | seq: u64 LE`
+// and the op's byte strings, each `len: u32 LE | bytes`, and an optional one
+// as `0`, or `1` and the string. Version 1 had no sessions
 // to open: its logs and snapshots are refused, not misread.
 const VERSION: u8 = 2;
 
 impl Request {
     /// Names the request while it is in flight: a command's `(client, seq)`,
-    /// or an open's nonce with seq 0, which no command has.
+    /// or the nonce of one of the others with seq 0, which no command has.
     pub fn id(&self) -> (u64, u64) {
         match self {
-            Request::Open { nonce, .. } => (*nonce, 0),
+            Request::Open { nonce, .. } | Request::GetMany { nonce, .. } => (*nonce, 0),
             Request::Command(cmd) => (cmd.client, cmd.seq),
         }
     }
@@ -443,6 +471,14 @@ impl Request {
                 let mut out = vec![VERSION, 4];
                 out.extend_from_slice(&nonce.to_le_bytes());
                 out.extend_from_slice(&idle.to_le_bytes());
+                return out;
+            }
+            Request::GetMany { nonce, keys } => {
+                let mut out = vec![VERSION, 5];
+                out.extend_from_slice(&nonce.to_le_bytes());
+                for key in keys {
+                    put_bytes(&mut out, key);
+                }
                 return out;
             }
             Request::Command(cmd) => cmd,
@@ -480,6 +516,12 @@ impl Request {
                 nonce: r.u64()?,
                 idle: r.u64()?,
             }
+        } else if tag == 5 {
+            let (nonce, mut keys) = (r.u64()?, Vec::new());
+            while !r.0.is_empty() {
+                keys.push(r.bytes()?);
+            }
+            Request::GetMany { nonce, keys }
         } else {
             let (client, seq, key) = (r.u64()?, r.u64()?, r.bytes()?);
             if seq == 0 {
@@ -617,6 +659,23 @@ mod tests {
         assert_eq!(kv, restored);
     }
 
+    /// Values come back in the order of the keys, with absent and repeated
+    /// keys in their places, and reading changes nothing.
+    #[test]
+    fn many_keys_are_read_in_order() {
+        let mut kv = sessions();
+        apply(&mut kv, cmd(1, 1, put("x", "a")));
+        apply(&mut kv, cmd(1, 2, put("y", "")));
+        let before = kv.snapshot();
+        let many = Request::GetMany {
+            nonce: 7,
+            keys: ["y", "none", "x", "y"].map(Into::into).to_vec(),
+        };
+        let values = vec![Some(vec![]), None, Some("a".into()), Some(vec![])];
+        assert_eq!(apply(&mut kv, many), Outcome::Reply(Reply::Values(values)));
+        assert_eq!(kv.snapshot(), before);
+    }
+
     /// A command under a session nobody opened is refused and changes
     /// nothing: it might be a retry the table no longer knows.
     #[test]
@@ -735,6 +794,7 @@ mod tests {
             Reply::Done,
             Reply::Cas(false),
             Reply::Cas(true),
+            Reply::Values(vec![Some("v".into()), None, Some(vec![])]),
         ] {
             let bytes = reply.encode();
             assert_eq!(Reply::decode(&bytes), Some(reply.clone()));
@@ -778,6 +838,13 @@ mod tests {
         let mut bytes = open.encode();
         assert_eq!(Request::decode(&bytes), Some(open));
         assert_eq!(Request::decode(&bytes[..bytes.len() - 1]), None);
+        let many = Request::GetMany {
+            nonce: 1 << 40,
+            keys: vec!["k".into(), vec![], "k".into()],
+        };
+        let cut = many.encode().len() - 1;
+        assert_eq!(Request::decode(&many.encode()[..cut]), None);
+        assert_eq!(Request::decode(&many.encode()), Some(many));
         bytes[0] = 1;
         assert_eq!(Request::decode(&bytes), None, "version 1");
         let unnumbered = cmd(1, 0, put("k", "v")).encode();

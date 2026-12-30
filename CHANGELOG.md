@@ -56,6 +56,8 @@
   ms to 155 ms. The format of the snapshot file changed.
 - A follower writes a snapshot from the leader to disk chunk by chunk, not all
   of it after the last one (#70).
+- `Client::get_many` reads many keys in one request and at one moment (#75).
+  24 keys take one client as long as one key does.
 
 ## 0.1.0 (2026-12-22)
 

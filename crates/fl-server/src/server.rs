@@ -16,7 +16,8 @@
 //!   date;
 //! - `2`: the request didn't decode;
 //! - `3`: the command's session doesn't exist, so it was not applied;
-//! - `4`: the request is over `MAX_REQUEST` bytes, so it was not looked at.
+//! - `4`: the request is over `MAX_REQUEST` bytes, so it was not looked at;
+//! - `6`: the values of a `GetMany` come to more than `MAX_VALUES` bytes.
 //!
 //! A tail follows the committed log. It sends `after: u64 LE` and gets back
 //! `0 | fl_kv::Changes`: the keys written after that index, possibly none
@@ -36,7 +37,7 @@
 use crate::env::{FileDisk, OsEnv};
 use crate::frame;
 use fl_env::{Env, Nanos, NodeId};
-use fl_kv::{Command, Op, Outcome, Replica, Reply, Request};
+use fl_kv::{Command, Kv, Op, Outcome, Replica, Reply, Request};
 use fl_raft::node::{self, Node, Role};
 use std::collections::HashMap;
 use std::io;
@@ -80,10 +81,15 @@ pub const MALFORMED: u8 = 2;
 pub const EXPIRED: u8 = 3;
 pub const TOO_BIG: u8 = 4;
 pub const NOT_HANDED_OVER: u8 = 5;
+pub const TOO_MANY: u8 = 6;
 
 /// The biggest client request a node takes. Each becomes one log entry, and
 /// an entry has to fit in one frame, with room to spare, to be replicated.
 pub const MAX_REQUEST: usize = 1 << 20;
+
+/// The most bytes of values one `GetMany` gets. The node loop copies and
+/// sends them itself, and does nothing else meanwhile.
+pub const MAX_VALUES: usize = 4 << 20;
 
 /// A running node. Dropping it doesn't stop it; `stop` does.
 pub struct Handle {
@@ -268,9 +274,9 @@ fn node_loop(
     let mut clients: HashMap<u64, TcpStream> = HashMap::new();
     // Requests proposed here, by `Request::id`: the connection to answer.
     let mut writes: HashMap<(u64, u64), u64> = HashMap::new();
-    // ReadIndex reads started here: read id -> each get it is for, as
-    // (connection, key).
-    let mut reads: HashMap<u64, Vec<(u64, Vec<u8>)>> = HashMap::new();
+    // ReadIndex reads started here: read id -> each get it is for, with the
+    // connection to answer.
+    let mut reads: HashMap<u64, Vec<(u64, Request)>> = HashMap::new();
     // Confirmed reads `(id, index)` waiting for the replica to reach `index`.
     let mut ready: Vec<(u64, u64)> = Vec::new();
     // What to propose next: `(Request::id, connection, request)`.
@@ -292,8 +298,8 @@ fn node_loop(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        // The gets that arrived this turn: `(connection, key)`.
-        let mut gets: Vec<(u64, Vec<u8>)> = Vec::new();
+        // The gets that arrived this turn, of one key or many.
+        let mut gets: Vec<(u64, Request)> = Vec::new();
         for ev in first.into_iter().chain(rx.try_iter().take(1024)) {
             match ev {
                 Event::Peer(from, msg) => {
@@ -330,9 +336,10 @@ fn node_loop(
                 }
                 Event::Request(conn, req) => match Request::decode(&req) {
                     None => answer_client(&mut clients, conn, &[MALFORMED]),
-                    Some(Request::Command(Command {
-                        op: Op::Get(key), ..
-                    })) => gets.push((conn, key)),
+                    Some(
+                        get @ (Request::GetMany { .. }
+                        | Request::Command(Command { op: Op::Get(_), .. })),
+                    ) => gets.push((conn, get)),
                     Some(request) => batch.push((request.id(), conn, req)),
                 },
             }
@@ -395,9 +402,8 @@ fn node_loop(
             if index > applied {
                 return true;
             }
-            for (conn, key) in reads.remove(&id).unwrap_or_default() {
-                let value = replica.kv.get(&key).map(<[u8]>::to_vec);
-                answer_client(&mut clients, conn, &ok(&Reply::Value(value).encode()));
+            for (conn, get) in reads.remove(&id).unwrap_or_default() {
+                answer_client(&mut clients, conn, &read(&replica.kv, &get));
             }
             false
         });
@@ -417,6 +423,23 @@ fn node_loop(
         leader.store(node.role() == Role::Leader, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// The answer to a get. All of a `GetMany` is read here, between two applied
+/// entries, so its values are from one moment.
+fn read(kv: &Kv, get: &Request) -> Vec<u8> {
+    let reply = match get {
+        Request::GetMany { keys, .. } => {
+            let bytes = |k: &Vec<u8>| kv.get(k).map_or(0, <[u8]>::len);
+            if keys.iter().map(bytes).sum::<usize>() > MAX_VALUES {
+                return vec![TOO_MANY];
+            }
+            kv.get_many(keys)
+        }
+        Request::Command(cmd) => Reply::Value(kv.get(cmd.op.key()).map(<[u8]>::to_vec)),
+        Request::Open { .. } => unreachable!("not a get"),
+    };
+    ok(&reply.encode())
 }
 
 fn ok(answer: &[u8]) -> Vec<u8> {
@@ -529,15 +552,19 @@ mod tests {
 
     /// Sends one get to node `i` as a client would, and returns its answer.
     fn ask(nodes: &[Handle], i: usize) -> Vec<u8> {
-        let mut s = TcpStream::connect(nodes[i].addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        frame::write(&mut s, &[1]).unwrap();
         let get = Request::Command(Command {
             client: 0,
             seq: 1,
             op: Op::Get(b"k".to_vec()),
         });
-        frame::write(&mut s, &get.encode()).unwrap();
+        request(&nodes[i], &get)
+    }
+
+    fn request(node: &Handle, request: &Request) -> Vec<u8> {
+        let mut s = TcpStream::connect(node.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        frame::write(&mut s, &[1]).unwrap();
+        frame::write(&mut s, &request.encode()).unwrap();
         frame::read(&mut s).unwrap().expect("an answer")
     }
 
@@ -753,6 +780,95 @@ mod tests {
         for node in nodes {
             node.stop().unwrap();
         }
+    }
+
+    /// A `GetMany` is answered through ReadIndex, by the leader only, and
+    /// adds nothing to the log.
+    #[test]
+    fn many_keys_are_read_without_a_log_entry() {
+        let nodes = cluster("many", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let mut c = crate::client::Client::new(addrs.clone());
+        c.put(b"a", b"1").unwrap();
+        c.put(b"b", b"2").unwrap();
+        let l = wait_for_one_leader(&nodes);
+        let upto = |after| match crate::tail::Tail::new(vec![addrs[l]]).poll(after) {
+            Ok(Changes::Keys { upto, .. }) => upto,
+            other => panic!("{other:?}"),
+        };
+        let before = upto(0);
+        let many = Request::GetMany {
+            nonce: 1,
+            keys: [b"b", b"x", b"a"].map(|k| k.to_vec()).to_vec(),
+        };
+        let values = vec![Some(b"2".to_vec()), None, Some(b"1".to_vec())];
+        assert_eq!(
+            request(&nodes[l], &many),
+            ok(&Reply::Values(values).encode())
+        );
+        assert_eq!(request(&nodes[(l + 1) % 3], &many)[0], NOT_LEADER);
+        assert_eq!(upto(0), before);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// One client writes 1, 2, 3 and so on to `a`, each time then to `b`. At
+    /// any moment `a` is level with `b` or one ahead, and every read of both
+    /// has to show that, whichever it names first.
+    #[test]
+    fn many_keys_are_read_at_one_moment() {
+        let nodes = cluster("moment", 3);
+        let addrs: Vec<SocketAddr> = nodes.iter().map(|n| n.addr).collect();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            let keys = [[b"a", b"b"], [b"b", b"a"]].map(|ks| ks.map(|k| k.to_vec()).to_vec());
+            for (ahead, keys) in keys.into_iter().enumerate() {
+                let mut c = crate::client::Client::new(addrs.clone());
+                let done = &done;
+                s.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let read = c.get_many(keys.clone()).unwrap();
+                        let number = |v: &Option<Vec<u8>>| v.as_ref().map_or(0, |v| v[0]);
+                        let (a, b) = (number(&read[ahead]), number(&read[1 - ahead]));
+                        assert!(a == b || a == b + 1, "a is {a} and b is {b}");
+                    }
+                });
+            }
+            let mut c = crate::client::Client::new(addrs.clone());
+            for i in 1..=100 {
+                c.put(b"a", &[i]).unwrap();
+                c.put(b"b", &[i]).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let mut c = crate::client::Client::new(addrs);
+        let hundred = Some(vec![100]);
+        let read = c.get_many(vec![b"a".to_vec(), b"b".to_vec()]).unwrap();
+        assert_eq!(read, [hundred.clone(), hundred]);
+        assert_eq!(c.get_many(vec![]).unwrap(), []);
+        c.put(b"big", &vec![7; MAX_VALUES / 8]).unwrap();
+        let e = c.get_many(vec![b"big".to_vec(); 9]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+    }
+
+    /// The same value many times over counts each time.
+    #[test]
+    fn a_get_of_too_much_is_refused() {
+        let mut kv = Kv::default();
+        kv.apply(1, &Request::Open { nonce: 0, idle: 9 });
+        let op = Op::Put(b"k".to_vec(), vec![7; MAX_VALUES / 4]);
+        let (client, seq) = (1, 1);
+        kv.apply(2, &Request::Command(Command { client, seq, op }));
+        let keys = |n| Request::GetMany {
+            nonce: 0,
+            keys: vec![b"k".to_vec(); n],
+        };
+        assert_eq!(read(&kv, &keys(4))[0], OK);
+        assert_eq!(read(&kv, &keys(5)), [TOO_MANY]);
     }
 
     /// Gets that arrive together share one ReadIndex round, and each client
