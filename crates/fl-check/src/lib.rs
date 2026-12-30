@@ -59,6 +59,7 @@ impl fmt::Display for Violation {
                 Some(Reply::Done) => "ok".into(),
                 Some(Reply::Cas(true)) => "ok".into(),
                 Some(Reply::Cas(false)) => "mismatch".into(),
+                Some(Reply::Values(vs)) => format!("{vs:?}"), // no `Op` gets one
             };
             let span = format!("{}–{done}", ms(e.invoke));
             writeln!(f, "  client {}  {span}  {op:<20} = {result}", e.client)?;
