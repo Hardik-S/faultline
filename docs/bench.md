@@ -54,6 +54,23 @@ clients and 50% reads, 3,694 ops/s before and 3,710 after, with a p99 of 15.6
 and 15.8 ms (medians of twelve 2 s runs, taking turns, on another day than the
 table).
 
+## Reading many keys at once
+
+`Client::get_many` reads a page of keys in one request and one ReadIndex
+round (D14). `--page 24` makes each get of the benchmark such a read, with
+95% reads:
+
+| Clients | Keys per read | reads/s | keys/s | get p50 | get p99 |
+|---|---|---|---|---|---|
+| 1 | 1 | 1,144 | 1,144 | 0.69 ms | 1.21 ms |
+| 1 | 24 | 966 | 23,184 | 0.70 ms | 1.28 ms |
+| 32 | 1 | 5,907 | 5,907 | 4.92 ms | 10.95 ms |
+| 32 | 24 | 4,692 | 112,608 | 6.25 ms | 12.88 ms |
+
+Medians of three 3 s runs, the two page sizes taking turns. A client on its
+own waits no longer for 24 keys than for one: the round is the cost, not
+the lookups. With 32 clients the loop also has the larger answers to send.
+
 ## Writing with a large state
 
 ```

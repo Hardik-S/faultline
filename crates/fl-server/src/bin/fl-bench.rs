@@ -1,10 +1,11 @@
 //! `fl-bench [--clients N] [--secs T] [--reads PCT] [--keys K] [--value B]
-//! [--snap-every E] [--fill MB]`: starts a
+//! [--snap-every E] [--fill MB] [--page P]`: starts a
 //! 3-node cluster in this process (real loopback TCP, real fsync, in a
 //! temp directory), then runs N closed-loop clients for T seconds. Each
 //! does a get with probability PCT%, otherwise a put of B bytes, on one of K
 //! keys, and the run reports throughput and latency percentiles (D9).
 //! `--fill` first writes that much under other keys, for a large state.
+//! `--page` makes each get read P random keys at once.
 //!
 //! `fl-bench --stops N`: how long writes stall when the leader is stopped,
 //! N times without warning and N times after it handed over.
@@ -40,6 +41,7 @@ fn main() {
     );
     let value = flag("--value", 100) as usize;
     let snap_every = flag("--snap-every", 10_000);
+    let page = flag("--page", 1);
     let dir = std::env::temp_dir().join(format!("fl-bench-{}", std::process::id()));
     let stops = flag("--stops", 0);
     if stops > 0 {
@@ -76,16 +78,23 @@ fn main() {
                 let mut c = Client::new(addrs);
                 let (mut gets, mut puts) = (Vec::new(), Vec::new());
                 while Instant::now() < end {
-                    let key = format!("key{}", rng.random_range(0..keys)).into_bytes();
                     let get = rng.random_range(0..100) < reads;
-                    let op = if get {
-                        Op::Get(key)
+                    let mut key = || format!("key{}", rng.random_range(0..keys)).into_bytes();
+                    let took = if get && page > 1 {
+                        let keys = (0..page).map(|_| key()).collect();
+                        let t = Instant::now();
+                        c.get_many(keys).expect("request timed out");
+                        t.elapsed()
                     } else {
-                        Op::Put(key, vec![b'v'; value])
+                        let op = if get {
+                            Op::Get(key())
+                        } else {
+                            Op::Put(key(), vec![b'v'; value])
+                        };
+                        let t = Instant::now();
+                        c.call(op).expect("request timed out");
+                        t.elapsed()
                     };
-                    let t = Instant::now();
-                    c.call(op).expect("request timed out");
-                    let took = t.elapsed();
                     if get { &mut gets } else { &mut puts }.push(took);
                 }
                 (gets, puts)
