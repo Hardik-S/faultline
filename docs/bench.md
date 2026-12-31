@@ -71,6 +71,28 @@ Medians of three 3 s runs, the two page sizes taking turns. A client on its
 own waits no longer for 24 keys than for one: the round is the cost, not
 the lookups. With 32 clients the loop also has the larger answers to send.
 
+## Gets at a follower or at the leader
+
+Any node answers gets (D16). `--at-followers` sends each client's gets to one
+of the two followers, and its puts still go to the leader. 95% reads, medians
+of five 2 s runs, taking turns:
+
+| Clients | Value | Gets at | ops/s | get p50 | get p99 | put p50 |
+|---|---|---|---|---|---|---|
+| 1 | 100 B | the leader | 1,455 | 0.57 ms | 1.22 ms | 2.80 ms |
+| 1 | 100 B | followers | 879 | 1.04 ms | 1.82 ms | 3.14 ms |
+| 32 | 100 B | the leader | 5,828 | 5.09 ms | 13.22 ms | 5.69 ms |
+| 32 | 100 B | followers | 6,449 | 4.46 ms | 13.86 ms | 4.04 ms |
+| 32 | 64 KiB | the leader | 2,831 | 10.61 ms | 23.89 ms | 11.96 ms |
+| 32 | 64 KiB | followers | 3,341 | 8.87 ms | 24.84 ms | 6.97 ms |
+
+A client on its own pays for the extra trip to the leader: its gets take
+almost twice as long. With 32 clients the leader's loop has fewer answers to
+send, so puts wait less. The gain of 11 to 18% is no more than the spread
+between runs (4,215 to 5,958 ops/s in the third row), but it held in both
+workloads. All three nodes share one CPU and no real network here, and the
+network of the leader's machine is what follower reads are meant to spare.
+
 ## Writing with a large state
 
 ```
@@ -159,8 +181,9 @@ timeout would come on top.
   one loop turn share those fsyncs, which is why throughput keeps rising
   with clients while p50 grows slowly.
 - **A get** costs no fsync: one heartbeat round to a majority to confirm
-  leadership, then a read from the leader's replica. With one client that
-  is about 1 ms. Gets that reach the loop in the same turn share one round
+  leadership, then a read from the replica of the node asked, with a trip
+  to the leader first if that is a follower. With one client and the leader
+  that is about 1 ms. Gets that reach the loop in the same turn share one round
   (#33). Under load, gets wait behind puts on the same single-threaded
   node loop.
 - **The node loop is one thread** by design (D2: the same state machine

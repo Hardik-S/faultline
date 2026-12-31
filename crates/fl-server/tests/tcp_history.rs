@@ -44,8 +44,8 @@ fn client(
     stop: &AtomicBool,
 ) -> Vec<Event> {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(id);
-    // Gets start at a node of the client's own, often a follower. It must
-    // send them on to the leader. If it answers itself, it answers them all.
+    // Gets start at a node of the client's own, often a follower, which
+    // answers them all until it stops.
     let mut own_node_first = addrs.clone();
     own_node_first.rotate_left(id as usize % NODES);
     let [mut writer, mut reader] = [addrs, own_node_first].map(|addrs| {

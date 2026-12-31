@@ -114,6 +114,38 @@ pub enum Msg {
     TimeoutNow {
         term: u64,
     },
+    /// A follower has a read to serve and asks for its ReadIndex. `id` is
+    /// the follower's, echoed in the answer.
+    ReadRequest {
+        term: u64,
+        id: u64,
+    },
+    /// The index to serve read `id` at, confirmed as for a read of the
+    /// leader's own. `None`: the sender can't confirm reads now.
+    ReadReply {
+        term: u64,
+        id: u64,
+        index: Option<u64>,
+    },
+}
+
+/// A read this node must confirm as leader.
+struct Read {
+    term: u64,
+    round: u64,
+    index: u64,
+    /// The follower that serves it and its id there, or `None` if this node
+    /// serves it.
+    asker: Option<(NodeId, u64)>,
+}
+
+/// A read this follower serves, once the leader it asked has confirmed it.
+struct Forwarded {
+    id: u64,
+    /// The term it was asked in. A term has one leader, so this says whom.
+    term: u64,
+    sent: Nanos,
+    index: Option<u64>,
 }
 
 /// What a leader knows about one follower's log (Figure 2's `nextIndex` and
@@ -170,8 +202,10 @@ pub struct Node {
     round: u64,
     /// Per peer, the highest round it acked in our current term, while leader.
     acked: BTreeMap<NodeId, u64>,
-    /// Reads waiting for a majority to ack their round: `(term, round, index)`.
-    reads: Vec<(u64, u64, u64)>,
+    /// Reads waiting for a majority to ack their round.
+    reads: Vec<Read>,
+    /// Reads waiting for the leader to confirm them, while a follower.
+    forwarded: Vec<Forwarded>,
     /// For `lease_read` only: when each round not yet confirmed was sent,
     /// and the lease the latest confirmed round grants.
     round_sent: BTreeMap<u64, Nanos>,
@@ -219,6 +253,7 @@ impl Node {
             round: 0,
             acked: BTreeMap::new(),
             reads: Vec::new(),
+            forwarded: Vec::new(),
             round_sent: BTreeMap::new(),
             lease_until: 0,
         };
@@ -357,35 +392,99 @@ impl Node {
     }
 
     /// Starts a ReadIndex read (thesis §6.4) and returns its id, or `None`
-    /// if this node can't serve reads now: it doesn't lead, or nothing from
-    /// its own term is committed yet, so its commit index may be behind what
-    /// an earlier leader committed.
+    /// if this node can't serve reads now: it knows of no leader, or it leads
+    /// but nothing from its own term is committed yet, so its commit index
+    /// may be behind what an earlier leader committed.
     ///
-    /// The read's index is the current commit index. It becomes ready (see
-    /// `ready_reads`) once a majority has acked a heartbeat sent after now,
-    /// which proves no newer leader existed when the read arrived. Serve it
-    /// from the state machine once that has applied through the index.
+    /// The read's index is the leader's current commit index. It becomes
+    /// ready (see `ready_reads`) once a majority has acked a heartbeat sent
+    /// after now, which proves no newer leader existed when the read arrived.
+    /// Serve it from the state machine once that has applied through the
+    /// index. A follower asks the leader for all that, and then serves the
+    /// read itself.
     pub fn read_index(&mut self, env: &mut dyn Env) -> Option<u64> {
+        if self.role == Role::Leader {
+            return self.start_read(env, None);
+        }
+        let leader = self.leader?;
+        // Random, not counted: a node that restarts counts from the start
+        // again, and an answer to a read from before could then pass for the
+        // answer to a new one, with an index from before that one arrived.
+        let id = env.rng().next_u64();
+        self.forwarded.push(Forwarded {
+            id,
+            term: self.term(),
+            sent: env.now(),
+            index: None,
+        });
+        let term = self.term();
+        send(env, leader, &Msg::ReadRequest { term, id });
+        Some(id)
+    }
+
+    /// The leader's part of a read: a new round, which it returns.
+    fn start_read(&mut self, env: &mut dyn Env, asker: Option<(NodeId, u64)>) -> Option<u64> {
         if self.role != Role::Leader || self.log.term_at(self.commit) != Some(self.term()) {
             return None;
         }
         self.new_round(env.now());
-        self.reads.push((self.term(), self.round, self.commit));
+        self.reads.push(Read {
+            term: self.term(),
+            round: self.round,
+            index: self.commit,
+            asker,
+        });
         for p in self.cfg.peers.clone() {
             self.send_append(env, p);
         }
         Some(self.round)
     }
 
-    /// Takes the reads that are confirmed, as `(id, index)`. A read started
-    /// in a term this node no longer leads is dropped: its client times out.
+    /// Takes the reads that are confirmed, as `(id, index)`. A read is
+    /// dropped if the term it started in is over, and a follower's also if
+    /// the leader's answer is overdue: see `reading`.
     pub fn ready_reads(&mut self) -> Vec<(u64, u64)> {
         let (term, leading) = (self.term(), self.role == Role::Leader);
-        self.reads.retain(|&(t, _, _)| leading && t == term);
+        self.reads.retain(|r| leading && r.term == term);
         let confirmed = self.confirmed_round();
-        let (ready, waiting) = self.reads.iter().partition(|&&(_, r, _)| r <= confirmed);
-        self.reads = waiting;
-        ready.into_iter().map(|(_, r, i)| (r, i)).collect()
+        let mut ready = Vec::new();
+        self.reads.retain(|r| {
+            let take = r.asker.is_none() && r.round <= confirmed;
+            if take {
+                ready.push((r.round, r.index));
+            }
+            !take
+        });
+        let led = self.role == Role::Follower && self.leader.is_some();
+        self.forwarded.retain(|f| {
+            if let Some(index) = f.index {
+                ready.push((f.id, index));
+            }
+            f.index.is_none() && led && f.term == term
+        });
+        ready
+    }
+
+    /// Whether read `id` can still become ready. If not, and `ready_reads`
+    /// didn't return it, its client has to ask again.
+    pub fn reading(&self, id: u64) -> bool {
+        let own = |r: &Read| r.asker.is_none() && r.round == id;
+        self.reads.iter().any(own) || self.forwarded.iter().any(|f| f.id == id)
+    }
+
+    /// Tells followers the index of each of their reads that is confirmed.
+    fn answer_askers(&mut self, env: &mut dyn Env) {
+        let (term, confirmed) = (self.term(), self.confirmed_round());
+        self.reads.retain(|r| {
+            let Some((asker, id)) = r.asker else {
+                return true;
+            };
+            if r.term == term && r.round <= confirmed {
+                let index = Some(r.index);
+                send(env, asker, &Msg::ReadReply { term, id, index });
+            }
+            r.term == term && r.round > confirmed
+        });
     }
 
     /// The round a majority has acked, counting our own (every round).
@@ -654,6 +753,9 @@ impl Node {
                 self.leader_seen_at = Some(env.now());
                 self.leader = Some(from);
                 self.reset_election_timer(env);
+                // A read or its answer got lost: its client asks again.
+                let overdue = env.now().saturating_sub(self.cfg.election_timeout);
+                self.forwarded.retain(|f| f.sent >= overdue);
                 // Consistency check: we must hold the leader's entry at `prev`.
                 // Below our base, we did: it is committed, in our snapshot.
                 let holds =
@@ -743,6 +845,7 @@ impl Node {
                     return Ok(());
                 }
                 self.heard_from(from, round);
+                self.answer_askers(env);
                 let Some(p) = self.progress.get_mut(&from) else {
                     return Ok(());
                 };
@@ -776,6 +879,7 @@ impl Node {
                     return Ok(());
                 }
                 self.heard_from(from, round);
+                self.answer_askers(env);
                 let latest = self.snapshots.latest();
                 // Only an ack that moves the transfer, on or back (the
                 // follower restarted), calls for a chunk. Answering a
@@ -802,6 +906,22 @@ impl Node {
                     self.campaign(env, true)?;
                 }
             }
+            Msg::ReadRequest { term: _, id } => {
+                if self.start_read(env, Some((from, id))).is_none() {
+                    let index = None;
+                    send(env, from, &Msg::ReadReply { term, id, index });
+                }
+            }
+            // One that comes late, or from a leader since deposed, is still
+            // right: it led after this read began, and `index` is committed.
+            Msg::ReadReply { term: _, id, index } => match index {
+                Some(_) => {
+                    if let Some(f) = self.forwarded.iter_mut().find(|f| f.id == id) {
+                        f.index = index;
+                    }
+                }
+                None => self.forwarded.retain(|f| f.id != id),
+            },
         }
         Ok(())
     }
@@ -1023,7 +1143,9 @@ impl Msg {
             | Msg::InstallSnapshot { term, .. }
             | Msg::SnapshotAck { term, .. }
             | Msg::AppendAck { term, .. }
-            | Msg::TimeoutNow { term } => term,
+            | Msg::TimeoutNow { term }
+            | Msg::ReadRequest { term, .. }
+            | Msg::ReadReply { term, .. } => term,
         }
     }
 
@@ -1086,6 +1208,9 @@ impl Msg {
                 round,
             } => (7, vec![*term, *index, *offset, *round], &[]),
             Msg::TimeoutNow { term } => (8, vec![*term], &[]),
+            Msg::ReadRequest { term, id } => (9, vec![*term, *id], &[]),
+            // A committed index is never 0.
+            Msg::ReadReply { term, id, index } => (10, vec![*term, *id, index.unwrap_or(0)], &[]),
         };
         let mut out = vec![tag];
         for f in fields {
@@ -1171,6 +1296,15 @@ impl Msg {
                 round: r.word()?,
             },
             8 => Msg::TimeoutNow { term: r.word()? },
+            9 => Msg::ReadRequest {
+                term: r.word()?,
+                id: r.word()?,
+            },
+            10 => Msg::ReadReply {
+                term: r.word()?,
+                id: r.word()?,
+                index: Some(r.word()?).filter(|&i| i > 0),
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(msg)

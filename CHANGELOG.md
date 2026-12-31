@@ -58,6 +58,9 @@
   of it after the last one (#70).
 - `Client::get_many` reads many keys in one request and at one moment (#75).
   24 keys take one client as long as one key does.
+- Any node answers gets, a follower at an index it asks the leader for (#79).
+  With 32 clients that read at followers, the cluster does 11 to 18% more
+  operations. A lone client's gets take almost twice as long there.
 
 ## 0.1.0 (2026-12-22)
 

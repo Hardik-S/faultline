@@ -70,12 +70,34 @@ fn retries_without_sessions_are_not_linearizable() {
     assert!(failed > 0);
 }
 
+/// Followers serve reads too, so the campaign checks those as well.
+#[test]
+fn campaign_reads_at_followers() {
+    let run = run_raft(0, 3, Faults::default()).unwrap();
+    assert!(run.follower_reads > 0, "{run:?}");
+}
+
 /// And for reads: when any node answers a get from its own replica instead
 /// of a confirmed ReadIndex, some history shows a stale read.
 #[test]
 fn reads_without_read_index_are_not_linearizable() {
     let faults = Faults {
         stale_reads: true,
+        ..Faults::default()
+    };
+    let failed = (0..50)
+        .filter_map(|seed| run_raft(seed, 3, faults).err())
+        .filter(|e| e.contains("is not linearizable"))
+        .count();
+    assert!(failed > 0);
+}
+
+/// A confirmed read still has to wait for the replica: a follower that is
+/// behind the read's index serves a stale value.
+#[test]
+fn confirmed_reads_that_do_not_wait_are_not_linearizable() {
+    let faults = Faults {
+        unapplied_reads: true,
         ..Faults::default()
     };
     let failed = (0..50)
@@ -104,7 +126,7 @@ fn reads_at_two_moments_are_caught() {
 
 /// And for snapshots: one that drops the session table makes a node that
 /// loads it refuse writes the other replicas apply, so its data falls
-/// behind theirs, and once it leads, gets return old values (219 of 300
+/// behind theirs, and once it leads, gets return old values (259 of 300
 /// seeds fail at 3 nodes).
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
@@ -164,6 +186,17 @@ fn messages_round_trip_and_reject_garbage() {
             handed_over: true,
         },
         Msg::TimeoutNow { term: 9 },
+        Msg::ReadRequest { term: 9, id: 7 },
+        Msg::ReadReply {
+            term: 9,
+            id: 7,
+            index: Some(3),
+        },
+        Msg::ReadReply {
+            term: 9,
+            id: 7,
+            index: None,
+        },
         Msg::Vote {
             term: 9,
             granted: true,
@@ -230,7 +263,7 @@ fn messages_round_trip_and_reject_garbage() {
     .encode();
     vote[9] = 2; // `granted` must be 0 or 1
     assert_eq!(Msg::decode(&vote), None);
-    assert_eq!(Msg::decode(&[9]), None);
+    assert_eq!(Msg::decode(&[11]), None);
     // An entry count that the bytes after it don't back up.
     let mut short = Msg::Append {
         term: 1,
