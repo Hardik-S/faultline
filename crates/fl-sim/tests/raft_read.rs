@@ -178,3 +178,36 @@ fn a_node_that_no_longer_leads_refuses_a_followers_read() {
         Some(Msg::ReadReply { term, id, index })
     );
 }
+
+/// Why a read's id is random. A follower asks, restarts, and asks again
+/// after a write. The answer to its first read arrives only now, with an
+/// index from before the write, and mustn't pass for the second's. Ids
+/// counted from 0 at each start would be the same.
+#[test]
+fn an_answer_from_before_a_restart_confirms_nothing() {
+    let mut c = Cluster::new(&[&[], &[], &[]]);
+    c.run(400);
+    let l = c.leader();
+    let f = (l + 1) % 3;
+    let (term, before) = (c.nodes[l].term(), c.nodes[l].commit_index());
+    let old = c.nodes[f].read_index(&mut c.envs[f]).unwrap();
+    c.restart(f);
+    c.envs[f].outbox.clear();
+    let write = c.nodes[l]
+        .propose(&mut c.envs[l], b"put".to_vec())
+        .unwrap()
+        .unwrap();
+    c.run(50);
+    let id = c.nodes[f].read_index(&mut c.envs[f]).unwrap();
+    let late = Msg::ReadReply {
+        term,
+        id: old,
+        index: Some(before),
+    };
+    c.nodes[f]
+        .step(&mut c.envs[f], l as u32, &late.encode())
+        .unwrap();
+    assert_eq!(c.nodes[f].ready_reads(), []);
+    c.run(1);
+    assert_eq!(c.nodes[f].ready_reads(), [(id, write)]);
+}
