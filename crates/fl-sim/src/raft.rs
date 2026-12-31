@@ -73,9 +73,10 @@ impl Env for NodeEnv<'_> {
     }
 }
 
-/// A node's own monotonic clock (D7): `offset + real * rate / 1000`. It
-/// never jumps or runs backwards, but nodes disagree on the time and on
-/// how long a timeout lasts.
+/// A node's own monotonic clock (D7): `offset + real * rate / 1000`. Nodes
+/// disagree on the time and on how long a timeout lasts. It never runs
+/// backwards, which `Env::now` promises, but it can jump ahead: the campaign
+/// then raises `offset`.
 #[derive(Clone, Copy)]
 pub struct Clock {
     pub offset: Nanos,
@@ -313,6 +314,7 @@ fn config(id: NodeId, n: u32, max_batch: usize, max_bytes: usize) -> Config {
 /// Each node runs on its own clock, from a random offset at 0.8x to 1.25x
 /// real speed, so timeouts differ by up to 1.56x between nodes, and on 0.5%
 /// of events a random node pauses for up to 500 ms, like a stop-the-world GC.
+/// On another 0.5% a random node's clock jumps up to 2 s ahead.
 /// Three clients run gets, puts, deletes and cas on three keys, and reads
 /// of all three at once. On 0.5% of
 /// events the partition changes: it heals, or one link is cut one way, or one
@@ -339,8 +341,8 @@ pub struct Failure {
     pub faults: Vec<String>,
 }
 
-/// `run_raft`, injecting at most `max_faults` crashes, rots, pauses and
-/// partition changes. The decision to inject is still drawn after the
+/// `run_raft`, injecting at most `max_faults` crashes, rots, pauses, clock
+/// jumps, handovers and partition changes. The decision to inject is still drawn after the
 /// budget runs out, so the run is the unlimited one exactly up to the
 /// first fault it skips. The network's own drops, duplicates and delays
 /// are not counted: they are the weather, not events.
@@ -958,6 +960,21 @@ fn run(
             slots[v].paused_until = now + d;
             ("pause", now, v).hash(&mut trace);
             log.push(format!("t={}ms pause node {v} for {}ms", now / MS, d / MS));
+        }
+
+        // A random node's clock jumps ahead now and then, as when a virtual
+        // machine is moved to another host. Unlike after a pause, no messages
+        // are waiting: every timer has just run out, for no reason.
+        if !healed && rng.random_bool(0.005) && room(log) {
+            let v = rng.random_range(0..n) as usize;
+            let d = rng.random_range(MS..2_000 * MS);
+            slots[v].clock.offset += d;
+            ("jump", now, v, d).hash(&mut trace);
+            log.push(format!(
+                "t={}ms node {v}'s clock jumps {}ms ahead",
+                now / MS,
+                d / MS
+            ));
         }
 
         if !healed && rng.random_bool(0.005) && room(log) {

@@ -31,6 +31,8 @@ pub trait Disk {
 /// Everything a node may observe or do that isn't pure computation.
 /// Messages arrive by the driver calling into the node, so there is no `recv`.
 pub trait Env {
+    /// This node's clock. It never runs backwards, but it can jump ahead,
+    /// and nodes don't agree on it.
     fn now(&self) -> Nanos;
     fn rng(&mut self) -> &mut dyn RngCore;
     fn disk(&mut self) -> &mut dyn Disk;
