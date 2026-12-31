@@ -43,11 +43,11 @@ use fl_kv::{Command, Kv, Op, Outcome, Replica, Reply, Request};
 use fl_raft::node::{self, Node, Role};
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -154,16 +154,27 @@ pub fn spawn(cfg: Config, listener: TcpListener) -> io::Result<Handle> {
 }
 
 fn accept_loop(listener: TcpListener, tx: Sender<Event>, stop: &AtomicBool) {
+    // A second handle on every open connection. Its thread sits in a read,
+    // and would keep it open after the node has stopped.
+    let open: Arc<Mutex<HashMap<u64, TcpStream>>> = Arc::default();
     for (conn, stream) in (0..).zip(listener.incoming()) {
         if stop.load(Ordering::Relaxed) {
-            return;
+            break;
         }
         let Ok(stream) = stream else { continue };
-        let tx = tx.clone();
+        let Ok(second) = stream.try_clone() else {
+            continue;
+        };
+        open.lock().unwrap().insert(conn, second);
+        let (tx, open) = (tx.clone(), open.clone());
         thread::spawn(move || {
             let _ = read_loop(conn, stream, &tx);
+            open.lock().unwrap().remove(&conn);
             let _ = tx.send(Event::Gone(conn));
         });
+    }
+    for stream in open.lock().unwrap().values() {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 
@@ -762,6 +773,26 @@ mod tests {
             assert!(Instant::now() < deadline, "{:?}", status(&left));
         }
         left.stop().unwrap();
+    }
+
+    /// Whoever waits for an answer finds out at once that none will come.
+    #[test]
+    fn stopping_closes_the_connections() {
+        let node = cluster("stop", 1).remove(0);
+        let mut conns = [1, 2].map(|hello| {
+            let timeout = Duration::from_secs(5);
+            crate::client::connect(node.addr, timeout, hello).unwrap()
+        });
+        // Its thread is up, so it isn't the listener that closes these.
+        crate::client::status(node.addr).unwrap();
+        node.stop().unwrap();
+        for conn in &mut conns {
+            let end = frame::read(conn);
+            assert!(
+                !matches!(&end, Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)),
+                "still open"
+            );
+        }
     }
 
     #[test]

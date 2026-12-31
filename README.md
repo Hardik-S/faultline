@@ -58,4 +58,6 @@ Before stopping a node on purpose, have it hand leadership over, so writes don't
 ./target/release/fl-server --hand-over 127.0.0.1:7001
 ```
 
+To restart all of them, for an upgrade say, do it one at a time: hand over, stop, start, and go on to the next once `--status` shows that the node's `applied` has reached the leader's `commit`. Then no write fails (`crates/fl-server/tests/rolling_restart.rs`).
+
 A failing seed prints as `seed 18 step 26: ...`, and rerunning that seed replays the same run exactly. In the Raft campaign the first three failing seeds are also shrunk to the fewest faults that still fail, and printed with those faults and the flag that replays them (`--max-faults K`).

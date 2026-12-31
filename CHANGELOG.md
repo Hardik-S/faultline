@@ -65,6 +65,10 @@
   is (#81).
 - Clocks in the simulator jump ahead (#83), and `--lease-reads` plants the
   lease reads that D5 rejects.
+- `Handle::stop` closes the node's connections, as it always said (#85). A
+  client that waited for an answer used to wait until its timeout. Only
+  nodes inside another process were affected: a process that ends closes
+  its sockets.
 
 ## 0.1.0 (2026-12-22)
 
