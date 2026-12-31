@@ -1,11 +1,12 @@
 //! `fl-bench [--clients N] [--secs T] [--reads PCT] [--keys K] [--value B]
-//! [--snap-every E] [--fill MB] [--page P]`: starts a
+//! [--snap-every E] [--fill MB] [--page P] [--at-followers]`: starts a
 //! 3-node cluster in this process (real loopback TCP, real fsync, in a
 //! temp directory), then runs N closed-loop clients for T seconds. Each
 //! does a get with probability PCT%, otherwise a put of B bytes, on one of K
 //! keys, and the run reports throughput and latency percentiles (D9).
 //! `--fill` first writes that much under other keys, for a large state.
 //! `--page` makes each get read P random keys at once.
+//! `--at-followers` sends each client's gets to one of the two followers.
 //!
 //! `fl-bench --stops N`: how long writes stall when the leader is stopped,
 //! N times without warning and N times after it handed over.
@@ -67,18 +68,29 @@ fn main() {
     let mut c = Client::new(addrs.clone());
     c.put(b"warmup", b"").expect("cluster never served a write");
     fill(&mut c, flag("--fill", 0));
+    let at_followers = args.iter().any(|a| a == "--at-followers");
+    let l = nodes.iter().position(Handle::is_leader).expect("a leader");
 
     let start = Instant::now();
     let end = start + Duration::from_secs(secs);
     let threads: Vec<_> = (0..clients)
         .map(|id| {
-            let addrs = addrs.clone();
+            // Both clients of a thread ask the leader first, or a follower
+            // for gets: the client sends them to the first address it has.
+            let from = |node: usize| {
+                let mut addrs = addrs.clone();
+                addrs.rotate_left(node % 3);
+                Client::new(addrs)
+            };
+            let mut writer = from(l);
+            let follower = l + 1 + id as usize % 2;
+            let mut reader = from(if at_followers { follower } else { l });
             thread::spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(id);
-                let mut c = Client::new(addrs);
                 let (mut gets, mut puts) = (Vec::new(), Vec::new());
                 while Instant::now() < end {
                     let get = rng.random_range(0..100) < reads;
+                    let c = if get { &mut reader } else { &mut writer };
                     let mut key = || format!("key{}", rng.random_range(0..keys)).into_bytes();
                     let took = if get && page > 1 {
                         let keys = (0..page).map(|_| key()).collect();
