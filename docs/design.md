@@ -254,6 +254,18 @@ share a round, since one round proves the same thing for all of them.
 For the same reason one get can name many keys (D14): the leader reads
 them all between two applied entries, so they are from one moment.
 
+**Reads at a follower (D16).** A follower asks the leader for all that: it
+sends a `ReadRequest`, the leader starts a round for it, and once a majority
+has acked, a `ReadReply` carries the index back. The follower serves the read
+once its own replica has applied that far, so the value doesn't pass through
+the leader. The answer stays right however late it comes, since the round
+started after the read did. What must not happen is that it passes for the
+answer to another read, so the read's id is random. If the leader refuses,
+changes, or hasn't answered within an election timeout, the follower drops
+the read, and its client asks elsewhere. In 2,000 seeds at 3 nodes, followers
+answer 17,930 reads. `--unapplied-reads` serves them without waiting for the
+replica, which 8 of 300 seeds notice.
+
 The teeth: `--stale-reads` lets any node answer gets from its own
 replica, and 163 of 300 seeds then fail linearizability.
 
@@ -274,7 +286,7 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 220 of 300 seeds at 3 nodes.
+  `--snapshot-without-sessions` fails on 259 of 300 seeds at 3 nodes.
 - **Durability:** a snapshot is alone in one of two WAL-framed files. A
   save writes the new one to the other file in pieces, each synced, and then
   empties the old file. The last piece is marked. A crash before it is
@@ -355,12 +367,12 @@ unanswered, the outcome is unknown and the caller gets an error.
 
 In the campaign clients come and go and limits are 5 to 40 entries, so
 sessions expire while retries are in flight: over 2,000 seeds at 3 nodes,
-2,039 requests were given up that way. The history keeps them as pending,
+2,114 requests were given up that way. The history keeps them as pending,
 free to have happened or not.
 
 Over TCP (`fl-server`) the same protocol runs as frames: a node that
-doesn't lead answers `NOT_LEADER` at once, writes are answered when
-applied, and gets go through ReadIndex. The blocking client drops a
+doesn't lead answers writes with `NOT_LEADER` at once, the leader answers
+them when applied, and any node answers gets through ReadIndex. The blocking client drops a
 connection that timed out, so a late answer can never be read as the
 answer to a later request.
 
@@ -473,7 +485,7 @@ answered within 5 s, or the run fails as "not live". 5 s covers the
 slowest recovery the faults allow: a crashed node is back within 1 s, a
 pause ends within 0.5 s, and then an election takes a few timeouts and a
 client retries every 0.3 s. A rotted node stays down, and the majority
-left must still answer. Over 2,000 seeds at 3 nodes, 5,828 requests were
+left must still answer. Over 2,000 seeds at 3 nodes, 5,856 requests were
 in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker
@@ -503,11 +515,12 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 288 / 300 seeds |
+| `--lying-fsync` | forgotten votes and log entries | 287 / 300 seeds |
 | `--stale-reads` | reads without ReadIndex | 163 / 300 |
-| `--torn-reads` | a read of all keys at two moments | 114 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 237 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 233 / 300 |
+| `--torn-reads` | a read of all keys at two moments | 126 / 300 |
+| `--unapplied-reads` | a follower's reads before its replica is ready | 8 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 239 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 259 / 300 |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 
@@ -516,8 +529,8 @@ threads and client, which the simulator never runs. So
 `fl-server/tests/tcp_history.rs` runs five clients on three keys against
 three nodes on localhost while the leader stops and restarts from its
 files, every other time with a second node, and gives what the clients saw
-to the same checker. Each client sends its gets to a node of its own
-first, which has to pass them on unless it leads. A run takes about 6 s.
+to the same checker. Each client sends its gets to a node of its own,
+often a follower, until that one stops. A run takes about 6 s.
 Of 20 runs, all passed. With gets answered from any node's own state all
 20 failed, and with retries applied again 12 did. The simulator covers far
 more, and a failure here has no seed to replay. A stop also isn't a power
