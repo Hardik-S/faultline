@@ -11,8 +11,8 @@
 //! one at a time, and gets back one frame per request:
 //! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
 //!   session is open (`id: u64 LE`);
-//! - `1`, or `1 | id: u32 LE`: this node doesn't lead (or can't serve reads
-//!   yet). The id is the node it takes for the leader, which may be out of
+//! - `1`, or `1 | id: u32 LE`: this node doesn't lead, which a write needs,
+//!   or a get couldn't be confirmed with the leader. The id is the node it takes for the leader, which may be out of
 //!   date;
 //! - `2`: the request didn't decode;
 //! - `3`: the command's session doesn't exist, so it was not applied;
@@ -29,7 +29,8 @@
 //! after handing over to one if it led itself, and `5` if that took too
 //! long. Writes that arrive meanwhile wait for the outcome.
 //!
-//! Writes are answered once applied; gets go through ReadIndex (D5). A
+//! Writes are answered once applied. Gets go through ReadIndex (D5), and a
+//! follower asks the leader for it, then answers them itself (D16). A
 //! write that loses its leader midway gets no answer, and the client
 //! times out and retries the same `(client, seq)` elsewhere: the session
 //! table makes that safe (D6).
@@ -407,13 +408,19 @@ fn node_loop(
             }
             false
         });
-        if node.role() != Role::Leader {
-            // Its reads were dropped (see `ready_reads`) and changed nothing,
-            // so those clients can go elsewhere at once. Its writes may
-            // still commit: their clients time out and retry.
-            for (conn, _) in reads.drain().flat_map(|(_, gets)| gets) {
-                answer_client(&mut clients, conn, &not_leader(&node));
+        // Reads the node dropped changed nothing, so those clients can go
+        // elsewhere at once.
+        reads.retain(|&id, gets| {
+            let keep = node.reading(id) || ready.iter().any(|r| r.0 == id);
+            if !keep {
+                for (conn, _) in gets.drain(..) {
+                    answer_client(&mut clients, conn, &not_leader(&node));
+                }
             }
+            keep
+        });
+        if node.role() != Role::Leader {
+            // Its writes may still commit: their clients time out and retry.
             writes.clear();
         }
         if node.snapshot_due(applied, cfg.snap_every) {
@@ -550,14 +557,10 @@ mod tests {
         alone.stop().unwrap();
     }
 
-    /// Sends one get to node `i` as a client would, and returns its answer.
-    fn ask(nodes: &[Handle], i: usize) -> Vec<u8> {
-        let get = Request::Command(Command {
-            client: 0,
-            seq: 1,
-            op: Op::Get(b"k".to_vec()),
-        });
-        request(&nodes[i], &get)
+    /// Sends `op` to `node` as a client would, and returns its answer.
+    fn ask(node: &Handle, op: Op) -> Vec<u8> {
+        let (client, seq) = (0, 1);
+        request(node, &Request::Command(Command { client, seq, op }))
     }
 
     fn request(node: &Handle, request: &Request) -> Vec<u8> {
@@ -709,7 +712,7 @@ mod tests {
         let named = [&[NOT_LEADER][..], &(l as u32).to_le_bytes()].concat();
         let deadline = Instant::now() + Duration::from_secs(5);
         // It knows once the leader's first append has arrived.
-        while ask(&nodes, (l + 1) % 3) != named {
+        while ask(&nodes[(l + 1) % 3], Op::Delete(b"k".to_vec())) != named {
             assert!(Instant::now() < deadline);
         }
         for node in nodes {
@@ -717,20 +720,19 @@ mod tests {
         }
     }
 
-    /// A get waiting for its round when the leader loses its majority is
-    /// told to go elsewhere. It used to get no answer at all.
+    /// A get waiting for its round when the node loses its majority is told
+    /// to go elsewhere, whether the node led or asked the leader.
     #[test]
-    fn a_deposed_leader_answers_its_pending_gets() {
-        let mut nodes = cluster("deposed", 3);
-        let l = wait_for_one_leader(&nodes);
-        let leader = nodes.remove(l);
-        for node in nodes {
-            node.stop().unwrap();
-        }
-        let nodes = [leader];
-        assert_eq!(ask(&nodes, 0), [NOT_LEADER]);
-        for node in nodes {
-            node.stop().unwrap();
+    fn a_node_left_alone_answers_its_pending_gets() {
+        for led in [true, false] {
+            let mut nodes = cluster(&format!("alone-{led}"), 3);
+            let l = wait_for_one_leader(&nodes);
+            let left = nodes.remove(if led { l } else { (l + 1) % 3 });
+            for node in nodes {
+                node.stop().unwrap();
+            }
+            assert_eq!(ask(&left, Op::Get(b"k".to_vec())), [NOT_LEADER]);
+            left.stop().unwrap();
         }
     }
 
@@ -782,8 +784,8 @@ mod tests {
         }
     }
 
-    /// A `GetMany` is answered through ReadIndex, by the leader only, and
-    /// adds nothing to the log.
+    /// A `GetMany` is answered through ReadIndex, by any node, and adds
+    /// nothing to the log.
     #[test]
     fn many_keys_are_read_without_a_log_entry() {
         let nodes = cluster("many", 3);
@@ -802,11 +804,10 @@ mod tests {
             keys: [b"b", b"x", b"a"].map(|k| k.to_vec()).to_vec(),
         };
         let values = vec![Some(b"2".to_vec()), None, Some(b"1".to_vec())];
-        assert_eq!(
-            request(&nodes[l], &many),
-            ok(&Reply::Values(values).encode())
-        );
-        assert_eq!(request(&nodes[(l + 1) % 3], &many)[0], NOT_LEADER);
+        let answer = ok(&Reply::Values(values).encode());
+        for node in &nodes {
+            assert_eq!(request(node, &many), answer);
+        }
         assert_eq!(upto(0), before);
         for node in nodes {
             node.stop().unwrap();

@@ -2,6 +2,10 @@
 //! retried under the same `(client, seq)` until some node answers, so the
 //! session table applies a write once however often it is resent (D6). It
 //! opens its session before its first write; gets don't need one.
+//!
+//! Any node answers gets, only the leader takes writes. A client that writes
+//! ends up asking the leader for both. To read at a follower, use a second
+//! client for the gets, with that node's address first.
 
 use crate::frame;
 use crate::server::{EXPIRED, MALFORMED, MAX_REQUEST, NOT_LEADER, OK, TOO_BIG, TOO_MANY};
@@ -76,7 +80,7 @@ impl Client {
         self.call(Op::Put(key.to_vec(), value.to_vec())).map(drop)
     }
 
-    /// Runs `op` to completion, through whichever node leads. After an
+    /// Runs `op` to completion, a write through whichever node leads. After an
     /// error a write may or may not have taken effect.
     pub fn call(&mut self, op: Op) -> io::Result<Reply> {
         loop {
