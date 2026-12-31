@@ -200,6 +200,16 @@ pub fn hand_over(addr: SocketAddr) -> io::Result<()> {
     }
 }
 
+/// One line on how a node is doing (see `server::status`). It says what the
+/// node itself knows: one that is cut off can name a leader since deposed.
+pub fn status(addr: SocketAddr) -> io::Result<String> {
+    let mut c = connect(addr, Duration::from_secs(2), 4)?;
+    match frame::read(&mut c)?.as_deref() {
+        Some([OK, line @ ..]) => Ok(String::from_utf8_lossy(line).into_owned()),
+        _ => Err(bad("bad answer")),
+    }
+}
+
 /// Connects and says what kind of caller this is (see `server`). Reads on
 /// the connection give up after `timeout`.
 pub(crate) fn connect(addr: SocketAddr, timeout: Duration, hello: u8) -> io::Result<TcpStream> {

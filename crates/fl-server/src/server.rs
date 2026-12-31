@@ -7,7 +7,7 @@
 //!
 //! The first frame on a connection says who is calling: `0 | id: u32 LE`
 //! for a peer, `1` for a client, `2` for a tail, `3` for an operator who is
-//! about to stop this node. A client then sends `fl_kv::Request`s,
+//! about to stop this node, `4` for one who wants its status. A client then sends `fl_kv::Request`s,
 //! one at a time, and gets back one frame per request:
 //! - `0 | reply`: the command took effect (`fl_kv::Reply` encoding), or the
 //!   session is open (`id: u64 LE`);
@@ -27,7 +27,8 @@
 //!
 //! To the operator the node says `0` once it knows that another node leads,
 //! after handing over to one if it led itself, and `5` if that took too
-//! long. Writes that arrive meanwhile wait for the outcome.
+//! long. Writes that arrive meanwhile wait for the outcome. The status is
+//! `0` and a line of text, from any node, whether it hears from others or not.
 //!
 //! Writes are answered once applied. Gets go through ReadIndex (D5), and a
 //! follower asks the leader for it, then answers them itself (D16). A
@@ -73,6 +74,8 @@ enum Event {
     Tail(u64, u64),
     /// An operator wants another node to lead.
     HandOver(u64),
+    /// An operator wants this node's status.
+    Status(u64),
     Gone(u64),
 }
 
@@ -203,11 +206,13 @@ fn read_loop(conn: u64, mut stream: TcpStream, tx: &Sender<Event>) -> io::Result
                 }
             }
         }
-        [3] => {
+        [ask @ (3 | 4)] => {
             stream.set_write_timeout(Some(Duration::from_millis(200)))?;
-            if tx.send(Event::Client(conn, stream.try_clone()?)).is_ok()
-                && tx.send(Event::HandOver(conn)).is_ok()
-            {
+            let event = match ask {
+                3 => Event::HandOver(conn),
+                _ => Event::Status(conn),
+            };
+            if tx.send(Event::Client(conn, stream.try_clone()?)).is_ok() && tx.send(event).is_ok() {
                 frame::read(&mut stream)?; // keep the answer's stream open
             }
         }
@@ -332,6 +337,10 @@ fn node_loop(
                     }
                     hand_over.push(conn);
                 }
+                Event::Status(conn) => {
+                    let line = status(&node, replica.applied());
+                    answer_client(&mut clients, conn, &ok(line.as_bytes()));
+                }
                 Event::Request(conn, req) if req.len() > MAX_REQUEST => {
                     answer_client(&mut clients, conn, &[TOO_BIG]);
                 }
@@ -447,6 +456,22 @@ fn read(kv: &Kv, get: &Request) -> Vec<u8> {
         Request::Open { .. } => unreachable!("not a get"),
     };
     ok(&reply.encode())
+}
+
+/// What an operator needs to tell who leads, and whether this node is behind
+/// or cut off. `log` is the entries it still has.
+fn status(node: &Node, applied: u64) -> String {
+    let log = node.log();
+    format!(
+        "{:?} term={} leader={} commit={} applied={applied} log={}..={} snapshot={}",
+        node.role(),
+        node.term(),
+        node.leader().map_or("none".into(), |id| id.to_string()),
+        node.commit_index(),
+        log.base() + 1,
+        log.last_index(),
+        node.snapshot().index,
+    )
 }
 
 fn ok(answer: &[u8]) -> Vec<u8> {
@@ -703,6 +728,40 @@ mod tests {
         for node in nodes {
             node.stop().unwrap();
         }
+    }
+
+    /// All nodes name the same leader and get to the same applied index. A
+    /// node left alone still answers, and says that it has no leader.
+    #[test]
+    fn a_node_reports_its_status() {
+        let mut nodes = cluster("status", 3);
+        let mut c = crate::client::Client::new(nodes.iter().map(|n| n.addr).collect());
+        c.put(b"k", b"v").unwrap();
+        let status = |node: &Handle| {
+            let line = crate::client::status(node.addr).unwrap();
+            let (role, rest) = line.split_once(' ').unwrap();
+            (role.to_string(), rest.to_string())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines: Vec<_> = nodes.iter().map(status).collect();
+            let leads: Vec<_> = (0..3).filter(|&i| lines[i].0 == "Leader").collect();
+            if let [l] = leads[..]
+                && lines[l].1.contains(&format!(" leader={l} "))
+                && lines.iter().all(|line| line.1 == lines[l].1)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{lines:?}");
+        }
+        let left = nodes.remove(0);
+        for node in nodes {
+            node.stop().unwrap();
+        }
+        while !status(&left).1.contains(" leader=none ") {
+            assert!(Instant::now() < deadline, "{:?}", status(&left));
+        }
+        left.stop().unwrap();
     }
 
     #[test]
