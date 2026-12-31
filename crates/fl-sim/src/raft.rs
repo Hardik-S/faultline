@@ -204,6 +204,10 @@ pub struct Faults {
     /// others' `TEAR` later. Each value was current while the read ran,
     /// so only the check for one moment can tell.
     pub torn_reads: bool,
+    /// A node answers a read once the leader has confirmed it, without
+    /// waiting for its replica to reach the read's index. A follower is
+    /// often behind, so it serves a stale value (what D16 has it wait for).
+    pub unapplied_reads: bool,
     /// Snapshots keep the data but not the session table, so a node that
     /// loads one refuses, as expired, writes the other replicas apply (what
     /// `Kv::snapshot` documents).
@@ -849,7 +853,7 @@ fn run(
             let applied = slot.replica.applied();
             let leads = node.role() == Role::Leader;
             slot.ready.retain(|&(read, index)| {
-                if index > applied {
+                if index > applied && !faults.unapplied_reads {
                     return true;
                 }
                 if let (true, Some((_, keys))) = (faults.torn_reads, slot.reads.get(&read)) {
