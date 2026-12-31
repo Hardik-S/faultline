@@ -7,6 +7,9 @@
 //! `fl-server --hand-over HOST:PORT`: before stopping the node at that
 //! address, makes sure another one leads, so writes don't wait for an
 //! election. Exits with 1 if none took over.
+//!
+//! `fl-server --status HOST:PORT,HOST:PORT,...`: prints a line for each of
+//! those nodes: its role, term and leader, and how far it is.
 
 use fl_server::client;
 use fl_server::server::{self, Config};
@@ -33,11 +36,23 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("--hand-over {node}: {e}"))?;
         return client::hand_over(node).map_err(|e| e.to_string());
     }
+    let parse = |name: &str| -> Result<Vec<SocketAddr>, String> {
+        flag(name)?
+            .split(',')
+            .map(|a| a.parse().map_err(|e| format!("{name} {a}: {e}")))
+            .collect()
+    };
+    if args.iter().any(|a| a == "--status") {
+        for node in parse("--status")? {
+            match client::status(node) {
+                Ok(line) => println!("{node} {line}"),
+                Err(e) => println!("{node} no answer: {e}"),
+            }
+        }
+        return Ok(());
+    }
     let id: u32 = flag("--id")?.parse().map_err(|e| format!("--id: {e}"))?;
-    let addrs: Vec<SocketAddr> = flag("--peers")?
-        .split(',')
-        .map(|a| a.parse().map_err(|e| format!("--peers {a}: {e}")))
-        .collect::<Result<_, _>>()?;
+    let addrs = parse("--peers")?;
     let me = *addrs
         .get(id as usize)
         .ok_or(format!("--id {id} but only {} peers", addrs.len()))?;

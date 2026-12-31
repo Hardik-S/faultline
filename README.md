@@ -46,6 +46,12 @@ P=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 ./target/release/fl-server --id 2 --peers $P --dir data/2 &
 ```
 
+See which node leads and how far each one is:
+
+```
+./target/release/fl-server --status $P
+```
+
 Before stopping a node on purpose, have it hand leadership over, so writes don't wait for an election:
 
 ```
