@@ -201,6 +201,11 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
+    /// A leader answers a get without a round, while its lease lasts by its
+    /// own clock (`Node::lease_read`). Another node may lead by then: one it
+    /// handed over to, or one elected while the clocks disagreed (why D5 has
+    /// no lease reads).
+    pub lease_reads: bool,
     /// A read of all keys takes the first one's value once it may, and the
     /// others' `TEAR` later. Each value was current while the read ran,
     /// so only the check for one moment can tell.
@@ -649,7 +654,15 @@ fn run(
                     // A get needs no log entry: ReadIndex confirms that the
                     // leader still leads, and this node's replica answers.
                     Some(keys) => {
-                        let read = node.read_index(&mut env);
+                        let read = if faults.lease_reads {
+                            node.lease_read(&mut env).map(|index| {
+                                let read = env.rng.random();
+                                slot.ready.push((read, index));
+                                read
+                            })
+                        } else {
+                            node.read_index(&mut env)
+                        };
                         if let Some(read) = read {
                             slot.reads.insert(read, (request.id(), keys));
                         }
