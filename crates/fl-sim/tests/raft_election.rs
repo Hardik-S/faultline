@@ -164,6 +164,17 @@ fn messages_round_trip_and_reject_garbage() {
             handed_over: true,
         },
         Msg::TimeoutNow { term: 9 },
+        Msg::ReadRequest { term: 9, id: 7 },
+        Msg::ReadReply {
+            term: 9,
+            id: 7,
+            index: Some(3),
+        },
+        Msg::ReadReply {
+            term: 9,
+            id: 7,
+            index: None,
+        },
         Msg::Vote {
             term: 9,
             granted: true,
@@ -230,7 +241,7 @@ fn messages_round_trip_and_reject_garbage() {
     .encode();
     vote[9] = 2; // `granted` must be 0 or 1
     assert_eq!(Msg::decode(&vote), None);
-    assert_eq!(Msg::decode(&[9]), None);
+    assert_eq!(Msg::decode(&[11]), None);
     // An entry count that the bytes after it don't back up.
     let mut short = Msg::Append {
         term: 1,

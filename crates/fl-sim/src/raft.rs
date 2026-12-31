@@ -14,7 +14,8 @@
 //!
 //! The values proposed are KV commands from simulated clients, applied by a
 //! `fl_kv::Replica` on every node. Gets skip the log: the leader confirms
-//! them with ReadIndex and answers from its replica (D5). At the end, what
+//! them with ReadIndex, and the node asked answers from its own replica,
+//! leader or not (D5, D16). At the end, what
 //! the clients saw is checked for linearizability with `fl_check` (D8).
 //!
 //! Every node snapshots its replica each few dozen applied entries and
@@ -199,8 +200,8 @@ pub struct Faults {
     /// ReadIndex: a follower behind the leader, or a deposed leader, serves
     /// a stale value (what D5's ReadIndex prevents).
     pub stale_reads: bool,
-    /// A read of all keys takes the first one's value when it arrives, and
-    /// the others' `TEAR` later. Each value was current while the read ran,
+    /// A read of all keys takes the first one's value once it may, and the
+    /// others' `TEAR` later. Each value was current while the read ran,
     /// so only the check for one moment can tell.
     pub torn_reads: bool,
     /// Snapshots keep the data but not the session table, so a node that
@@ -635,16 +636,11 @@ fn run(
                         }
                         Ok(true)
                     }
-                    // A get needs no log entry: ReadIndex confirms that this
-                    // node still leads, and its replica answers.
+                    // A get needs no log entry: ReadIndex confirms that the
+                    // leader still leads, and this node's replica answers.
                     Some(keys) => {
                         let read = node.read_index(&mut env);
                         if let Some(read) = read {
-                            if faults.torn_reads {
-                                let first = slot.replica.kv.get(&keys[0]);
-                                slot.torn
-                                    .insert(read, (first.map(<[u8]>::to_vec), now + TEAR));
-                            }
                             slot.reads.insert(read, (request.id(), keys));
                         }
                         Ok(read.is_some())
@@ -848,9 +844,15 @@ fn run(
             slot.ready.extend(node.ready_reads());
             let applied = slot.replica.applied();
             slot.ready.retain(|&(read, index)| {
-                let torn = slot.torn.get(&read);
-                if index > applied || torn.is_some_and(|&(_, rest)| now < rest) {
+                if index > applied {
                     return true;
+                }
+                if let (true, Some((_, keys))) = (faults.torn_reads, slot.reads.get(&read)) {
+                    let first = || slot.replica.kv.get(&keys[0]).map(<[u8]>::to_vec);
+                    let torn = slot.torn.entry(read);
+                    if now < torn.or_insert_with(|| (first(), now + TEAR)).1 {
+                        return true;
+                    }
                 }
                 if let Some((request, keys)) = slot.reads.remove(&read) {
                     let client = clients
