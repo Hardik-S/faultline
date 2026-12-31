@@ -63,6 +63,8 @@
   operations. A lone client's gets take almost twice as long there.
 - `fl-server --status` prints a node's role, term and leader, and how far it
   is (#81).
+- Clocks in the simulator jump ahead (#83), and `--lease-reads` plants the
+  lease reads that D5 rejects.
 
 ## 0.1.0 (2026-12-22)
 

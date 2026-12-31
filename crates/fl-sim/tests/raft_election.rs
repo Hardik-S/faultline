@@ -126,7 +126,7 @@ fn reads_at_two_moments_are_caught() {
 
 /// And for snapshots: one that drops the session table makes a node that
 /// loads it refuse writes the other replicas apply, so its data falls
-/// behind theirs, and once it leads, gets return old values (259 of 300
+/// behind theirs, and once it leads, gets return old values (260 of 300
 /// seeds fail at 3 nodes).
 #[test]
 fn snapshots_without_sessions_are_not_linearizable() {
