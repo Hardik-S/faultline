@@ -6,6 +6,7 @@ const STALE: Faults = Faults {
     lying_fsync: false,
     retry_with_new_seq: false,
     stale_reads: true,
+    lease_reads: false,
     torn_reads: false,
     unapplied_reads: false,
     snapshot_without_sessions: false,

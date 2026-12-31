@@ -263,20 +263,22 @@ started after the read did. What must not happen is that it passes for the
 answer to another read, so the read's id is random. If the leader refuses,
 changes, or hasn't answered within an election timeout, the follower drops
 the read, and its client asks elsewhere. In 2,000 seeds at 3 nodes, followers
-answer 17,930 reads. `--unapplied-reads` serves them without waiting for the
-replica, which 8 of 300 seeds notice.
+answer 17,792 reads. `--unapplied-reads` serves them without waiting for the
+replica, which 5 of 300 seeds notice.
 
 The teeth: `--stale-reads` lets any node answer gets from its own
-replica, and 163 of 300 seeds then fail linearizability.
+replica, and 176 of 300 seeds then fail linearizability.
 
 **Lease reads** skip the heartbeat round: they trust that no other leader
 can exist for one election timeout after a majority last acked. D5
 rejects them because that depends on bounded clock drift, and the
 simulator runs every node at 0.8x to 1.25x real speed. `Node::lease_read`
-exists only to show the problem. A handover breaks the lease too, on any clock. With the leader's clock at quarter
-speed, a scripted test gets a stale read, and the same test passes with
-clocks in step. In the random campaign lease reads failed 0 of 2,000
-seeds: the window is real but narrow. That is the honest argument for
+exists only to show the problem. A handover breaks the lease too, on any
+clock. With the leader's clock at quarter speed, a scripted test gets a
+stale read, and the same test passes with clocks in step. With
+`--lease-reads` the random campaign serves the leader's gets this way, and
+1 of 12,000 seeds fails (1972), even with handovers and clock jumps: the
+window is real but narrow. That is the honest argument for
 ReadIndex: the failure is rare enough to escape random testing, and bad
 enough to matter.
 
@@ -286,7 +288,7 @@ enough to matter.
   (`Kv::snapshot`). A node that loads a snapshot without the sessions
   refuses, as expired, writes that the other replicas apply (§4), so its
   data falls behind theirs. Once it leads, gets return old values:
-  `--snapshot-without-sessions` fails on 259 of 300 seeds at 3 nodes.
+  `--snapshot-without-sessions` fails on 260 of 300 seeds at 3 nodes.
 - **Durability:** a snapshot is alone in one of two WAL-framed files. A
   save writes the new one to the other file in pieces, each synced, and then
   empties the old file. The last piece is marked. A crash before it is
@@ -419,7 +421,9 @@ Each Raft campaign run is 20 simulated seconds of an n-node cluster with:
   speed, so timeouts differ by up to 1.56x between nodes. On 0.5% of
   events a node pauses for up to 500 ms, like a stop-the-world GC. What
   arrives during a pause is queued and handled in one burst on resume,
-  much of it stale.
+  much of it stale. On another 0.5% a node's clock jumps up to 2 s ahead,
+  as when a virtual machine is moved: all its timers have run out, and
+  nothing is waiting. Clocks never run backwards, which `Env::now` promises.
 - **Load:** three clients run gets, puts, deletes and cas on three keys,
   with a 300 ms timeout and retries elsewhere. A client stays with the node
   that last answered it. That makes about 170 ops per run at 3 nodes.
@@ -485,7 +489,7 @@ answered within 5 s, or the run fails as "not live". 5 s covers the
 slowest recovery the faults allow: a crashed node is back within 1 s, a
 pause ends within 0.5 s, and then an election takes a few timeouts and a
 client retries every 0.3 s. A rotted node stays down, and the majority
-left must still answer. Over 2,000 seeds at 3 nodes, 5,856 requests were
+left must still answer. Over 2,000 seeds at 3 nodes, 5,865 requests were
 in flight when the faults stopped, and all of them were answered.
 
 ### The linearizability checker
@@ -515,12 +519,13 @@ that it must catch. Each is a flag on `fl-sim` and a test in the suite:
 
 | Planted fault | What breaks | Caught (3 nodes) |
 |---|---|---|
-| `--lying-fsync` | forgotten votes and log entries | 287 / 300 seeds |
-| `--stale-reads` | reads without ReadIndex | 163 / 300 |
-| `--torn-reads` | a read of all keys at two moments | 126 / 300 |
-| `--unapplied-reads` | a follower's reads before its replica is ready | 8 / 300 |
-| `--retry-new-seq` | retries the session table can't see | 239 / 300 |
-| `--snapshot-without-sessions` | snapshots that forget sessions | 259 / 300 |
+| `--lying-fsync` | forgotten votes and log entries | 289 / 300 seeds |
+| `--stale-reads` | reads without ReadIndex | 176 / 300 |
+| `--torn-reads` | a read of all keys at two moments | 105 / 300 |
+| `--unapplied-reads` | a follower's reads before its replica is ready | 5 / 300 |
+| `--retry-new-seq` | retries the session table can't see | 238 / 300 |
+| `--snapshot-without-sessions` | snapshots that forget sessions | 260 / 300 |
+| `--lease-reads` | reads at a leader another node has replaced | 1 / 12,000, so a scripted test covers it (§3) |
 | `--no-client-timeout` | requests stuck on a dead or deposed node (liveness) | 300 / 300 |
 | own-term commit check removed | Figure 8 | 4 / 2,000 (at 593abe4) |
 

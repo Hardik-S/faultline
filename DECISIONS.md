@@ -141,11 +141,16 @@ A replicated key-value store whose correctness claim is backed by evidence, not 
 ## D15. The simulator checks that a read of many keys is of one moment (replaces the last point of D14)
 - **Replaying the log gives every state the keys were ever in.** All nodes agree on that log, and the simulator keeps it. The values of each read of all keys must be one of those states.
 - **It adds to the linearizability check, and doesn't replace it.** An old state passes here, and the check per key finds it. Two current values that never met pass there, and this one finds them.
-- **The planted fault:** `--torn-reads` takes the first key's value 100 ms before the others. It fails 126 of 300 seeds, all of them through this check alone.
+- **The planted fault:** `--torn-reads` takes the first key's value 100 ms before the others. It fails 105 of 300 seeds, all of them through this check alone.
 
 ## D16. A follower may serve a read (extends D5)
 - **It asks the leader for the index.** The leader runs the ReadIndex round it would run for a get of its own, and answers with its commit index. The follower serves the get once its replica is there. So the value never passes through the leader.
 - **A late answer is still right.** Its round began after the get arrived, so a leader that has been deposed since led at that moment, and its index covers every write finished before.
 - **The read's id is random, not a counter.** A restarted node would count from the start again, and an answer to a read from before could pass for the answer to a new one. 6,000 seeds with a counter never hit this. A scripted test does.
 - **The cost is one more trip,** so a lone client's gets take about twice as long at a follower. The client therefore doesn't spread gets by itself. A caller that wants that gives a second client the follower's address first.
-- **The planted fault:** `--unapplied-reads` serves at once, without waiting for the replica. It fails 8 of 300 seeds.
+- **The planted fault:** `--unapplied-reads` serves at once, without waiting for the replica. It fails 5 of 300 seeds.
+
+## D17. Simulated clocks jump ahead, never back (extends D7)
+- **Ahead is what a real monotonic clock does,** for example when a virtual machine is moved to another host. Back it can't go: `Env::now` promises that, and `Instant` keeps it in `fl-server`.
+- **It isn't a pause.** After a pause the messages that arrived meanwhile are waiting, and the node hears from its leader first. After a jump every timer has run out with nothing waiting.
+- **Lease reads still fail only 1 of 12,000 seeds.** `--lease-reads` serves a leader's gets from its lease, with jumps and handovers going on. A campaign of 2,000 seeds would most likely have passed them, so a clean campaign isn't an argument for them. The argument against is D5's, and a scripted test shows it.
