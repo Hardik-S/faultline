@@ -121,7 +121,7 @@ pub fn check_key(events: &[Event]) -> bool {
         done: vec![0; events.len().div_ceil(64)],
         seen: HashSet::new(),
     };
-    search.from(&None)
+    search.run()
 }
 
 struct Search<'a> {
@@ -148,43 +148,61 @@ impl Search<'_> {
         self.done[i / 64] ^= 1 << (i % 64);
     }
 
-    // ponytail: recursion depth is the number of events on one key. Fine
-    // for the campaign's few hundred per key; make it a loop with an explicit
-    // stack if histories grow into the tens of thousands.
-    fn from(&mut self, value: &Option<Vec<u8>>) -> bool {
-        // Every completed event is placed: the rest are pending, and may
-        // never have happened.
-        if self.open().all(|i| self.events[i].complete.is_none()) {
-            return true;
+    // Keep the path on the heap: a long history on one hot key can exhaust
+    // the thread stack even when there is only one possible order.
+    fn run(&mut self) -> bool {
+        struct Frame {
+            value: Option<Vec<u8>>,
+            first_complete: u64,
+            candidates: std::ops::Range<usize>,
         }
-        if !self.seen.insert((self.done.clone(), value.clone())) {
-            return false;
-        }
-        // An event can go next only if nothing still open completed before
-        // it was invoked.
-        let first_complete = self
-            .open()
-            .filter_map(|i| self.events[i].complete)
-            .min()
-            .expect("some open event completed");
-        let candidates: Vec<usize> = self
-            .open()
-            .filter(|&i| self.events[i].invoke <= first_complete)
-            .collect();
-        for i in candidates {
-            let e = &self.events[i];
-            let (next, reply) = step(value, &e.op);
-            if e.result.as_ref().is_some_and(|r| *r != reply) {
-                continue;
-            }
-            self.flip(i);
-            let ok = self.from(&next);
-            self.flip(i);
-            if ok {
+
+        let mut path: Vec<Frame> = Vec::new();
+        let mut value = None;
+        loop {
+            // Pending events left on their own need never have happened.
+            let Some(first_complete) = self.open().filter_map(|i| self.events[i].complete).min()
+            else {
                 return true;
+            };
+            if self.seen.insert((self.done.clone(), value.clone())) {
+                path.push(Frame {
+                    value,
+                    first_complete,
+                    candidates: 0..self.events.len(),
+                });
+            } else if let Some(parent) = path.last() {
+                self.flip(parent.candidates.start - 1);
+            }
+
+            // Resume each parent just after the event it tried. A repeated
+            // state has no new children, so backtrack immediately there too.
+            loop {
+                let Some(parent) = path.last_mut() else {
+                    return false;
+                };
+                let next = parent.candidates.by_ref().find_map(|i| {
+                    let event = &self.events[i];
+                    if self.is_done(i) || event.invoke > parent.first_complete {
+                        return None;
+                    }
+                    let (next, reply) = step(&parent.value, &event.op);
+                    if event.result.as_ref().is_some_and(|r| *r != reply) {
+                        return None;
+                    }
+                    Some((i, next))
+                });
+                if let Some((i, next)) = next {
+                    self.flip(i);
+                    value = next;
+                    break;
+                }
+                path.pop();
+                if let Some(previous) = path.last() {
+                    self.flip(previous.candidates.start - 1);
+                }
             }
         }
-        false
     }
 }
 
@@ -222,6 +240,23 @@ mod tests {
 
     fn val(v: &str) -> Reply {
         Reply::Value(Some(v.into()))
+    }
+
+    #[test]
+    fn long_single_key_history_fits_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut history: Vec<_> = (0..2000)
+                    .map(|i| ev(2 * i, 2 * i + 1, get(), Reply::Value(None)))
+                    .collect();
+                assert!(check_key(&history));
+                history.last_mut().unwrap().result = Some(val("never written"));
+                assert!(!check_key(&history));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
