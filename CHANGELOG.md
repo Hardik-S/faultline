@@ -61,6 +61,8 @@
 - Any node answers gets, a follower at an index it asks the leader for (#79).
   With 32 clients that read at followers, the cluster does 11 to 18% more
   operations. A lone client's gets take almost twice as long there.
+- `fl-server --status` prints a node's role, term and leader, and how far it
+  is (#81).
 
 ## 0.1.0 (2026-12-22)
 
