@@ -70,6 +70,13 @@ fn retries_without_sessions_are_not_linearizable() {
     assert!(failed > 0);
 }
 
+/// Followers serve reads too, so the campaign checks those as well.
+#[test]
+fn campaign_reads_at_followers() {
+    let run = run_raft(0, 3, Faults::default()).unwrap();
+    assert!(run.follower_reads > 0, "{run:?}");
+}
+
 /// And for reads: when any node answers a get from its own replica instead
 /// of a confirmed ReadIndex, some history shows a stale read.
 #[test]

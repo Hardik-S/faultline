@@ -225,6 +225,9 @@ pub struct Run {
     /// Requests the clients made, all checked for linearizability. A read
     /// of many keys counts once for each.
     pub ops: u64,
+    /// Reads a node answered that wasn't leading. One of many keys counts
+    /// once.
+    pub follower_reads: u64,
     /// Requests given up because their session had expired.
     pub expired: u64,
     /// Requests still pending when the faults stopped, all answered since.
@@ -399,6 +402,7 @@ fn run(
     let idle = rng.random_range(5..=40);
     let mut installs = 0;
     let mut expired = 0;
+    let mut follower_reads = 0;
     let mut net = Net::new(NetFaults {
         drop: 0.05,
         duplicate: 0.05,
@@ -843,6 +847,7 @@ fn run(
             // Answer confirmed reads once the replica has caught up to them.
             slot.ready.extend(node.ready_reads());
             let applied = slot.replica.applied();
+            let leads = node.role() == Role::Leader;
             slot.ready.retain(|&(read, index)| {
                 if index > applied {
                     return true;
@@ -865,6 +870,7 @@ fn run(
                         {
                             values[0] = first;
                         }
+                        follower_reads += u64::from(!leads);
                         answer(client, &mut history[index..], reply, now, &net, &mut rng);
                     }
                 }
@@ -1050,6 +1056,7 @@ fn run(
         trace: trace.finish(),
         installs,
         ops: history.len() as u64,
+        follower_reads,
         expired,
         settled,
     })
